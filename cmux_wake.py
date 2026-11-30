@@ -308,8 +308,9 @@ def check(wait: dict, now: float) -> str | None:
     if now < wait.get("next_check", 0):
         return None
     try:
+        cwd = wait.get("when_cwd") or wait["cwd"]  # when_cwd: added for another session, from elsewhere
         result = subprocess.run(
-            wait["when"], shell=True, cwd=wait["cwd"], capture_output=True, text=True, timeout=CHECK_TIMEOUT
+            wait["when"], shell=True, cwd=cwd, capture_output=True, text=True, timeout=CHECK_TIMEOUT
         )
         code, output = result.returncode, (result.stdout + result.stderr).strip()
     except subprocess.TimeoutExpired:
@@ -348,6 +349,9 @@ def cmd_add(args) -> int:
 
     sessions = (cmux_json("sessions", "list", "--surface", surface) or {}).get("sessions", [])
     session = next((s for s in sessions if s.get("active_for_surface")), {})
+    here = os.getcwd()
+    # Another session resumes where it was started, which is where its agent keeps it, not where it is now.
+    started_in = args.surface and (session.get("launch_working_directory") or session.get("cwd"))
     wait = {
         "id": uuid.uuid4().hex[:6],
         "created": time.time(),
@@ -355,7 +359,7 @@ def cmd_add(args) -> int:
         "note": args.note or (args.prompt if len(args.prompt) <= 40 else args.prompt[:39] + "…"),
         "surface": surface,
         "workspace": session.get("workspace_id") or workspace,
-        "cwd": os.getcwd(),
+        "cwd": started_in or here,  # where a closed session is resumed
         "agent": session.get("agent", ""),
         "session": session.get("session_id", ""),
         "home": session.get("session_home") or "",
@@ -365,6 +369,8 @@ def cmd_add(args) -> int:
     try:
         if args.when:
             wait.update(when=args.when, every=parse_duration(args.every))
+            if here != wait["cwd"]:  # the condition runs where the wait was added
+                wait["when_cwd"] = here
         elif args.at:
             wait["at"] = parse_at(args.at, now).timestamp()
         else:
@@ -463,7 +469,7 @@ def main(argv: list[str] | None = None) -> int:
     trigger.add_argument("--when", metavar="COMMAND", help="shell command; the wait ends when it exits 0")
     add.add_argument("--every", default="5m", help="how often to run --when (default: 5m)")
     add.add_argument("--note", help="short label for the list and the sidebar pill")
-    add.add_argument("--surface", help="wake this cmux surface instead of the calling one")
+    add.add_argument("--surface", help="wake the session in this cmux surface instead of the calling one")
     add.add_argument("--fresh", action="store_true", help="start a new agent session instead of waking this one")
     add.add_argument("prompt", help="what the session should do when woken")
     add.set_defaults(func=cmd_add)
