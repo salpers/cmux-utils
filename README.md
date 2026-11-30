@@ -113,6 +113,8 @@ python3 -m unittest
 ruff check . && ruff format --check .
 ```
 
+To release, bump the version in `pyproject.toml`, `cmux_wake.py` and `.claude-plugin/plugin.json`. Once that is on `main`, CI tags it and publishes the GitHub release.
+
 ## License
 
 [MIT](LICENSE)

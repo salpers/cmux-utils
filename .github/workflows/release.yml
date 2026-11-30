@@ -1,0 +1,29 @@
+name: Release
+
+# A release is cut by bumping `version` in pyproject.toml. When main carries a version
+# that has no tag yet, this tags the commit and publishes a GitHub release.
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Tag and release a new version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="v$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          if gh release view "$version" >/dev/null 2>&1; then
+            echo "$version is already released"
+          else
+            gh release create "$version" --target "$GITHUB_SHA" --generate-notes
+          fi

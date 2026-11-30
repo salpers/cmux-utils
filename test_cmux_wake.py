@@ -36,6 +36,13 @@ class Parsing(unittest.TestCase):
             cw.parse_at("Wednesday", now)
 
 
+class Version(unittest.TestCase):
+    def test_the_three_places_that_state_the_version_agree(self):
+        root = Path(__file__).parent
+        self.assertIn(f'version = "{cw.__version__}"', (root / "pyproject.toml").read_text())
+        self.assertEqual(json.loads((root / ".claude-plugin/plugin.json").read_text())["version"], cw.__version__)
+
+
 class Ticking(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
