@@ -45,6 +45,7 @@ class Ticking(unittest.TestCase):
             self.enterContext(mock.patch.object(cw, name, path))
         self.enterContext(mock.patch.object(cw, "HEARTBEAT", home / "heartbeat"))
         self.enterContext(mock.patch.object(cw, "CONFIG", home / "config.json"))
+        self.enterContext(mock.patch.object(cw, "PANEL", home / "sidebars" / "cmux-wake.js"))
         self.calls = []
         self.alive = True
         self.enterContext(mock.patch.object(cw, "cmux", self.fake_cmux))
@@ -146,6 +147,23 @@ class Ticking(unittest.TestCase):
         self.assertEqual(kept["error"], "socket closed")
         self.assertEqual(cw.tick(now=1001), 0, "backs off instead of retrying every tick")
         self.assertEqual(cw.tick(now=1000 + cw.RETRY_AFTER + 1000), 1)
+
+    def test_panel_lists_the_waits_and_is_only_rewritten_when_they_change(self):
+        self.wait(at=5000)
+        self.wait(id="ev1", when="false", every=300, note="release")
+        cw.tick(now=1000)
+        text = cw.PANEL.read_text()
+        rows = json.loads(text.split("const WAITS = ")[1].split(";\nconst TICKED")[0])
+        self.assertEqual(
+            [(r["id"], r["state"], r["surface"]) for r in rows], [("ev1", "event", "surf1"), ("abc123", "", "surf1")]
+        )
+        self.assertIn("exit 1", rows[0]["on"])
+        self.assertNotIn("__", text)
+        before = cw.PANEL.stat().st_mtime_ns
+        cw.tick(now=1010)
+        self.assertEqual(cw.PANEL.stat().st_mtime_ns, before)
+        cw.tick(now=5000)
+        self.assertNotIn("abc123", cw.PANEL.read_text())
 
 
 if __name__ == "__main__":
