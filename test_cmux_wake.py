@@ -62,6 +62,7 @@ class Ticking(unittest.TestCase):
         self.has_session = True
         self.launch_dir = "/target"
         self.lifecycle = "idle"
+        self.session_id = "s1"
         self.queued = ["m1"]  # ids `agent inbox --state queued` lists
         self.send_refused = False
         self.enterContext(mock.patch.object(cw, "cmux", self.fake_cmux))
@@ -77,7 +78,7 @@ class Ticking(unittest.TestCase):
         self.calls.append(args)
         if args[:2] == ("sessions", "list"):
             session = {
-                "session_id": "s1", "stored_pid_exists": self.alive, "active_for_surface": self.active,
+                "session_id": self.session_id, "stored_pid_exists": self.alive, "active_for_surface": self.active,
                 "agent": "claude", "session_home": "/Users/me/.claude-work", "surface_id": self.live_in,
                 "workspace_id": "ws2", "launch_working_directory": self.launch_dir, "cwd": "/target/worktree",
                 "agent_lifecycle": self.lifecycle,
@@ -301,6 +302,34 @@ class Ticking(unittest.TestCase):
             cw.tick(now=1030)
         self.assertEqual(self.sent("send"), [])
         self.assertIn("message", json.loads((cw.DONE / "abc123.json").read_text()), "still watched")
+
+    def test_a_session_busy_when_woken_is_left_to_cmux(self):
+        self.lifecycle = "running"  # cmux delivers at its next step, so a nudge could only race that
+        self.wait(at=1000)
+        cw.tick(now=1000)
+        self.lifecycle = "idle"
+        cw.tick(now=1030)
+        self.assertEqual(self.sent("send"), [])
+
+    def test_only_the_wakes_own_live_session_in_that_surface_is_nudged(self):
+        # cmux keeps an exited session listed as idle, and the plain shell left there would run the nudge.
+        for knob, gone in (("alive", False), ("alive", None), ("session_id", "s2"), ("live_in", "surf2")):
+            with self.subTest(**{knob: gone}):
+                self.alive, self.session_id, self.live_in = True, "s1", "surf1"
+                self.wait(id=f"{knob}{gone}", at=1000)
+                cw.tick(now=1000)
+                setattr(self, knob, gone)
+                cw.tick(now=1030)
+                self.assertEqual(self.sent("send"), [])
+                self.assertNotIn("message", json.loads((cw.DONE / f"{knob}{gone}.json").read_text()))
+
+    def test_one_nudge_per_surface_per_tick(self):
+        self.wait(at=1000)
+        self.wait(id="def456", at=1000)
+        cw.tick(now=1000)
+        cw.tick(now=1001)  # one wake per session per tick, so the second fires now
+        cw.tick(now=1031)
+        self.assertEqual(len(self.nudges()), 1, "the first nudge makes the session busy")
 
     def test_a_message_delivered_meanwhile_is_not_nudged_and_no_longer_watched(self):
         self.wait(at=1000)
