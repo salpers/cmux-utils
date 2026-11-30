@@ -223,7 +223,7 @@ class Ticking(unittest.TestCase):
         """Run `add` from a Dock terminal: no agent of its own, and CMUX_WORKSPACE_ID is the window."""
         caller = tempfile.TemporaryDirectory()
         self.addCleanup(caller.cleanup)
-        env = {"CMUX_SURFACE_ID": "dock", "CMUX_WORKSPACE_ID": "window1"}
+        env = {"CMUX_SURFACE_ID": "dock", "CMUX_WORKSPACE_ID": "window1", "CLAUDE_CONFIG_DIR": "/Users/me/.claude-dock"}
         with contextlib.ExitStack() as stack:
             stack.enter_context(mock.patch.dict(cw.os.environ, env))
             stack.enter_context(mock.patch.object(cw.os, "getcwd", return_value=caller.name))
@@ -264,6 +264,37 @@ class Ticking(unittest.TestCase):
         (caller / "marker").touch()
         self.assertEqual(cw.tick(now=1000), 1)
         self.assertEqual(self.sent("agent", "message")[0][2], "surf1")
+
+    def test_a_named_session_without_a_record_is_stored_and_resumed(self):
+        self.has_session = False  # the agent exited cleanly, so cmux dropped its record
+        wait, caller = self.add_from_dock("--surface", "surf1", "--session", "s9", "--in", "5m", "p")
+        self.assertEqual(
+            {k: wait[k] for k in ("session", "agent", "home", "workspace", "cwd")},
+            {
+                "session": "s9", "agent": "claude", "home": "/Users/me/.claude-dock",
+                "workspace": "window1", "cwd": str(caller),
+            },
+        )  # fmt: skip
+        self.assertEqual(cw.tick(now=wait["at"]), 1)
+        (call,) = self.sent("new-workspace")  # window1 is not a workspace, so it gets one of its own
+        self.assertEqual(call[call.index("--cwd") + 1], str(caller))
+        self.assertTrue(command_of(call).startswith("CLAUDE_CONFIG_DIR=/Users/me/.claude-dock claude --resume s9 "))
+
+    def test_a_named_session_that_matches_the_record_changes_nothing(self):
+        wait, _ = self.add_from_dock("--surface", "surf1", "--session", "s1", "--in", "5m", "p")
+        self.assertEqual((wait["session"], wait["home"], wait["workspace"]), ("s1", "/Users/me/.claude-work", "ws2"))
+
+    def test_a_named_session_never_hijacks_a_different_one_in_that_surface(self):
+        with self.assertRaises(SystemExit) as refused:
+            self.add_from_dock("--surface", "surf1", "--session", "s9", "--in", "5m", "p")
+        self.assertIn("'s1', not 's9'", str(refused.exception))
+        self.assertEqual(cw.load_all(), [])
+
+    def test_a_named_session_and_fresh_are_refused_together(self):
+        with self.assertRaises(SystemExit) as refused:
+            self.add_from_dock("--surface", "surf1", "--session", "s1", "--fresh", "--in", "5m", "p")
+        self.assertIn("--fresh", str(refused.exception))
+        self.assertEqual(cw.load_all(), [])
 
 
 if __name__ == "__main__":

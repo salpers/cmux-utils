@@ -349,6 +349,15 @@ def cmd_add(args) -> int:
 
     sessions = (cmux_json("sessions", "list", "--surface", surface) or {}).get("sessions", [])
     session = next((s for s in sessions if s.get("active_for_surface")), {})
+    if args.session and args.fresh:  # --fresh starts a new session, so a named one would be dropped
+        sys.exit("cmux-wake: --session resumes a session and --fresh starts a new one; pass one of them")
+    if args.session and session and session.get("session_id") != args.session:
+        # Never let a named session hijack a different one that now lives in that surface.
+        sys.exit(f"cmux-wake: surface {surface} has session {session.get('session_id')!r}, not {args.session!r}")
+    if args.session and not session:  # the agent exited cleanly and cmux dropped its record
+        # ponytail: Claude only; add --agent when a caller names another agent's session.
+        home_env = agents()["claude"].get("home_env")
+        session = {"session_id": args.session, "agent": "claude", "session_home": os.environ.get(home_env or "", "")}
     here = os.getcwd()
     # Another session resumes where it was started, which is where its agent keeps it, not where it is now.
     started_in = args.surface and (session.get("launch_working_directory") or session.get("cwd"))
@@ -470,6 +479,7 @@ def main(argv: list[str] | None = None) -> int:
     add.add_argument("--every", default="5m", help="how often to run --when (default: 5m)")
     add.add_argument("--note", help="short label for the list and the sidebar pill")
     add.add_argument("--surface", help="wake the session in this cmux surface instead of the calling one")
+    add.add_argument("--session", help="the Claude session to resume if the surface has no record of it")
     add.add_argument("--fresh", action="store_true", help="start a new agent session instead of waking this one")
     add.add_argument("prompt", help="what the session should do when woken")
     add.set_defaults(func=cmd_add)

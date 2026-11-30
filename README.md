@@ -51,6 +51,7 @@ cmux-wake add --in 2h30m "<prompt>"
 cmux-wake add --when "<command>" --every 10m "<prompt>"   # ends when the command exits 0
 cmux-wake add --fresh --when "<command>" "<prompt>"       # hand it to a new session instead
 cmux-wake add --surface <surface-id> --in 5m "<prompt>"   # wake the session in another surface
+cmux-wake add --surface <surface-id> --session <session-id> --in 5m "<prompt>"   # and resume it if it has exited
 
 cmux-wake list
 cmux-wake rm <id>
@@ -67,6 +68,8 @@ A `--when` command runs in the directory where the wait was added, at most once 
 ```
 
 `--surface <id>` adds the wait for the session in another cmux surface, for example from a script in the Dock. The wait then belongs to that session: its agent, session id, config directory, workspace and the directory it was started in (where it is resumed) come from `cmux sessions list --surface <id>`, and only what that surface has no record of falls back to the terminal that ran `add`. A `--when` command still runs where the wait was added.
+
+When a Claude Code session exits cleanly, cmux forgets it, so `--surface` alone finds nothing to resume and the wait can only notify. If you know the session id, pass `--session <id>` as well. With no record for that surface, the wait resumes that session with `claude --resume` in the directory `add` ran in (so run it from the session's directory), with the `CLAUDE_CONFIG_DIR` and workspace of the terminal that ran `add`. If the surface does have a record and it names a different session, `add` refuses rather than wake the session that is there now. If it names the same session, `--session` changes nothing.
 
 ### Hand a wait to a fresh session
 
