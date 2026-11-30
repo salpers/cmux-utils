@@ -5,7 +5,7 @@ description: Schedule this session to be woken later, at a time or when an event
 
 # cmux-wake
 
-Use `cmux-wake` to wait for a time or an event. It wakes this session when the wait is over, even if the session was closed in between, and the user can see every waiting session with `cmux-wake list`.
+Use `cmux-wake` to wait for a time or an event. It wakes this session when the wait is over, even if the session was closed in between, and the user sees every waiting session in a panel in the cmux sidebar.
 
 Prefer it over `/loop`, cron tools, `sleep` and polling loops for any wait longer than a few minutes. Those live inside this session where the user cannot see them, and a polling loop spends tokens on every check.
 

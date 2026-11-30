@@ -28,7 +28,7 @@ Needs macOS, cmux 0.65 or newer and Python 3.9 or newer (the system Python works
 
 ```sh
 uv tool install git+https://github.com/salpers/cmux-wake   # or pipx install, same URL
-cmux-wake dock                                             # start the ticker in the cmux Dock
+cmux-wake dock                                             # start the ticker and show the panel
 ```
 
 Then teach your agents. In Claude Code:
@@ -64,11 +64,13 @@ A `--when` command runs in the directory where the wait was added, at most once 
 --when "curl -fsS https://example.com/health"                     # a service is up
 ```
 
-## The ticker
+## The panel and the ticker
 
-`cmux-wake watch` checks the clock and the conditions every 30 seconds and prints the list. `cmux-wake dock` opens it in the cmux Dock, so the waiting sessions stay visible in the right sidebar.
+`cmux-wake dock` does two things. It starts the ticker, `cmux-wake watch`, in a cmux Dock terminal, where it checks the clock and the conditions every 30 seconds. And it shows the waiting sessions as a panel in the right sidebar (the Custom button), each with a countdown. Click a row to jump to its session.
 
-It has to run inside cmux, because by default cmux only accepts commands from its own terminals. Nothing fires while it is not running, so `add` and `list` warn you when the last check is more than two minutes old. A wait that came due in the meantime fires on the next check and says how late it is.
+The panel is a [cmux custom sidebar](https://cmux.com/docs/custom-sidebars), which is a beta feature of cmux. Such a sidebar cannot read files, so `cmux-wake` writes the waits into `~/.config/cmux/sidebars/cmux-wake.js` and rewrites that file whenever they change. The panel turns red when the ticker has stopped.
+
+The ticker has to run inside cmux, because by default cmux only accepts commands from its own terminals. Nothing fires while it is not running, so `add` and `list` warn you when the last check is more than two minutes old. A wait that came due in the meantime fires on the next check and says how late it is.
 
 ## Agents
 
