@@ -1,0 +1,116 @@
+# cmux-wake
+
+[![CI](https://github.com/salpers/cmux-wake/actions/workflows/ci.yml/badge.svg)](https://github.com/salpers/cmux-wake/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+Tell a coding agent in [cmux](https://cmux.com) to come back later, at a time or when something happens. `cmux-wake` wakes the session when the wait is over and lists every session that is waiting.
+
+```console
+$ cmux-wake add --at "2026-12-02 08:50" --note "revert" "Run revert.sql and report the row counts"
+3f9a1c: waiting on Wed 02 Dec 08:50 (claude)
+
+$ cmux-wake add --when "gh release view v2.4.0" --every 10m --note "v2.4.0" "v2.4.0 is out. Run the backfill."
+b71e04: waiting on every 10m: gh release view v2.4.0 (claude)
+
+$ cmux-wake list
+ID      WAITING ON                                                                NOTE    WORKSPACE     AGENT
+b71e04  every 10m: gh release view v2.4.0  [last check Mon 30 Nov 11:40: exit 1]  v2.4.0  Deletion      claude
+3f9a1c  Wed 02 Dec 08:50                                                          revert  Feature flag  claude
+```
+
+Agents can already schedule themselves with `/loop` or a cron tool, but that schedule lives inside the session. You cannot see which sessions are waiting, a closed session never wakes, and waiting for an event means a polling loop that spends tokens on every check.
+
+With `cmux-wake` the waits live outside the sessions. A condition is a shell command that a ticker runs, so the agent uses no tokens until it exits 0. A session that was closed in the meantime is resumed in a new tab of its workspace.
+
+## Install
+
+Needs macOS, cmux 0.65 or newer and Python 3.9 or newer (the system Python works).
+
+```sh
+uv tool install git+https://github.com/salpers/cmux-wake   # or pipx install, same URL
+cmux-wake dock                                             # start the ticker in the cmux Dock
+```
+
+Then teach your agents. In Claude Code:
+
+```
+/plugin marketplace add salpers/cmux-wake
+/plugin install cmux-wake@cmux-wake
+```
+
+For any other agent, copy [`skills/cmux-wake/SKILL.md`](skills/cmux-wake/SKILL.md) into its skills folder or paste it into `AGENTS.md`.
+
+## Use
+
+You rarely type these yourself. You say "come back to this on Wednesday morning" or "pick this up once the release is out", and the agent runs `cmux-wake add` from its own terminal.
+
+```sh
+cmux-wake add --at 08:50 "<prompt>"                  # next 08:50, local time
+cmux-wake add --at "2026-12-02 08:50" "<prompt>"
+cmux-wake add --in 2h30m "<prompt>"
+cmux-wake add --when "<command>" --every 10m "<prompt>"   # ends when the command exits 0
+
+cmux-wake list
+cmux-wake rm <id>
+```
+
+The prompt is what the session receives when it wakes. `--note` sets a short label for the list and for the pill each wait gets in the cmux sidebar.
+
+A `--when` command runs in the directory where the wait was added, at most once per `--every` (default `5m`), with a 60 second limit. Its output is passed on to the agent.
+
+```sh
+--when "gh pr view 123 --json state -q .state | grep -q MERGED"   # a PR was merged
+--when "test -e /tmp/export-done"                                 # a file appeared
+--when "curl -fsS https://example.com/health"                     # a service is up
+```
+
+## The ticker
+
+`cmux-wake watch` checks the clock and the conditions every 30 seconds and prints the list. `cmux-wake dock` opens it in the cmux Dock, so the waiting sessions stay visible in the right sidebar.
+
+It has to run inside cmux, because by default cmux only accepts commands from its own terminals. Nothing fires while it is not running, so `add` and `list` warn you when the last check is more than two minutes old. A wait that came due in the meantime fires on the next check and says how late it is.
+
+## Agents
+
+| Agent | Session is running | Session is gone |
+| --- | --- | --- |
+| Claude Code | `cmux agent message`, delivered through cmux's hooks without typing into the terminal | `claude --resume <id> "<prompt>"` in a new tab of the same workspace |
+| Codex | typed into the terminal, because its hooks cannot wake an idle session | `codex resume <id> "<prompt>"` in a new tab |
+| none (plain shell) | a cmux notification for you | the same |
+
+The agent, its session id and its config directory (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`) come from `cmux sessions`, so a session with a non-default config directory resumes with the same one.
+
+To start your agent through a wrapper, or to add another agent, override the adapter in `~/.config/cmux-wake/config.json`:
+
+```json
+{
+  "agents": {
+    "claude": { "resume": ["my-wrapper", "--resume", "{session}", "{prompt}"] },
+    "myagent": { "deliver": "type", "resume": "myagent --profile \"$(basename {home})\" --continue {session} {prompt}" }
+  }
+}
+```
+
+`deliver` is `message` (cmux hooks) or `type` (keystrokes). `resume` is an argument list, or a string when you need a shell snippet. `{session}`, `{prompt}` and `{home}` (the config directory, empty for the default one) are filled in, already quoted in a string. Keys you leave out keep their defaults.
+
+## Limits
+
+- The Mac has to be awake and cmux has to be running. A wait that comes due while the lid is closed fires late.
+- The ticker runs each `--when` command as you, with your credentials. Only add conditions you would run yourself.
+- A condition that never becomes true waits until you `rm` it. The list shows its last exit code.
+- Codex support is written from its documentation and has not been tested against a live Codex session.
+
+Waits are plain JSON files in `~/.local/state/cmux-wake/waits/`, so you can read or delete one by hand.
+
+## Development
+
+The whole tool is [`cmux_wake.py`](cmux_wake.py), standard library only.
+
+```sh
+python3 -m unittest
+ruff check . && ruff format --check .
+```
+
+## License
+
+[MIT](LICENSE)
