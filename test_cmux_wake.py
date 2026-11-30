@@ -1,0 +1,152 @@
+"""Run with: python3 -m unittest"""
+
+import json
+import subprocess
+import tempfile
+import unittest
+from datetime import datetime
+from pathlib import Path
+from unittest import mock
+
+import cmux_wake as cw
+
+
+def ok(stdout=""):
+    return subprocess.CompletedProcess([], 0, stdout, "")
+
+
+def command_of(call):
+    return call[call.index("--command") + 1]
+
+
+class Parsing(unittest.TestCase):
+    def test_duration(self):
+        self.assertEqual(cw.parse_duration("90s"), 90)
+        self.assertEqual(cw.parse_duration("2h30m"), 9000)
+        for bad in ("", "5", "5 m", "soon"):
+            with self.assertRaises(ValueError):
+                cw.parse_duration(bad)
+
+    def test_clock_time_rolls_to_tomorrow_once_passed(self):
+        now = datetime(2026, 11, 30, 10, 0)
+        self.assertEqual(cw.parse_at("10:30", now), datetime(2026, 11, 30, 10, 30))
+        self.assertEqual(cw.parse_at("08:50", now), datetime(2026, 12, 1, 8, 50))
+        self.assertEqual(cw.parse_at("2026-12-02 08:50", now), datetime(2026, 12, 2, 8, 50))
+        with self.assertRaises(ValueError):
+            cw.parse_at("Wednesday", now)
+
+
+class Ticking(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        home = Path(tmp.name)
+        for name, path in (("STATE", home), ("WAITS", home / "waits"), ("DONE", home / "done")):
+            self.enterContext(mock.patch.object(cw, name, path))
+        self.enterContext(mock.patch.object(cw, "HEARTBEAT", home / "heartbeat"))
+        self.enterContext(mock.patch.object(cw, "CONFIG", home / "config.json"))
+        self.calls = []
+        self.alive = True
+        self.enterContext(mock.patch.object(cw, "cmux", self.fake_cmux))
+
+    if not hasattr(unittest.TestCase, "enterContext"):  # Python < 3.11
+
+        def enterContext(self, cm):
+            value = cm.__enter__()
+            self.addCleanup(cm.__exit__, None, None, None)
+            return value
+
+    def fake_cmux(self, *args):
+        self.calls.append(args)
+        if args[:2] == ("sessions", "list"):
+            return ok(json.dumps({"sessions": [{"session_id": "s1", "stored_pid_exists": self.alive}]}))
+        if args[:2] == ("workspace", "list"):
+            return ok(json.dumps({"workspaces": [{"id": "ws1", "title": "Work"}]}))
+        return ok()
+
+    def wait(self, **extra):
+        wait = {
+            "id": "abc123", "created": 0, "prompt": "run the revert", "note": "revert",
+            "surface": "surf1", "workspace": "ws1", "cwd": "/tmp", "agent": "claude",
+            "session": "s1", "home": "", **extra,
+        }  # fmt: skip
+        cw.save(wait)
+        return wait
+
+    def sent(self, *prefix):
+        return [c for c in self.calls if c[: len(prefix)] == prefix]
+
+    def test_timer_fires_only_once_due_and_is_then_done(self):
+        self.wait(at=1000)
+        self.assertEqual(cw.tick(now=999), 0)
+        self.assertEqual(cw.tick(now=1000), 1)
+        (message,) = self.sent("agent", "message")
+        self.assertEqual(message[2], "surf1")
+        self.assertIn("run the revert", message[-1])
+        self.assertEqual(cw.load_all(), [])
+        self.assertTrue((cw.DONE / "abc123.json").exists())
+        self.assertEqual(cw.tick(now=2000), 0)
+
+    def test_event_fires_when_the_command_succeeds_and_is_polled_at_its_interval(self):
+        flag = cw.STATE / "released"
+        self.wait(when=f"test -e {flag}", every=300)
+        self.assertEqual(cw.tick(now=1000), 0)
+        flag.touch()
+        self.assertEqual(cw.tick(now=1100), 0, "not polled again before the interval has passed")
+        self.assertEqual(cw.tick(now=1300), 1)
+
+    def test_dead_session_is_resumed_in_its_workspace_with_its_config_dir(self):
+        self.alive = False
+        self.wait(at=1000, home="/Users/me/.claude-work")
+        self.assertEqual(cw.tick(now=1000), 1)
+        (call,) = self.sent("new-surface")
+        self.assertIn("ws1", call)
+        self.assertTrue(command_of(call).startswith("CLAUDE_CONFIG_DIR=/Users/me/.claude-work claude --resume s1 "))
+        self.assertEqual(self.sent("agent", "message"), [])
+
+    def test_config_swaps_the_resume_command(self):
+        cw.CONFIG.write_text(json.dumps({"agents": {"claude": {"resume": ["cc", "-r", "{session}", "{prompt}"]}}}))
+        self.alive = False
+        self.wait(at=1000)
+        cw.tick(now=1000)
+        self.assertTrue(command_of(self.sent("new-surface")[0]).startswith("cc -r s1 "))
+
+    def test_resume_can_be_a_shell_snippet_that_receives_the_config_dir(self):
+        snippet = "s={home}; SEAT=${s##*/} wrapper -r {session} {prompt}"
+        cw.CONFIG.write_text(json.dumps({"agents": {"claude": {"resume": snippet}}}))
+        self.alive = False
+        self.wait(at=1000, home="/Users/me/.claude work")
+        cw.tick(now=1000)
+        command = command_of(self.sent("new-surface")[0])
+        self.assertTrue(command.startswith("s='/Users/me/.claude work'; SEAT=${s##*/} wrapper -r s1 '[cmux-wake]"))
+
+    def test_a_broken_adapter_fails_that_wait_without_stopping_the_ticker(self):
+        cw.CONFIG.write_text(json.dumps({"agents": {"claude": {"resume": 42}}}))
+        self.alive = False
+        self.wait(at=1000)
+        self.assertEqual(cw.tick(now=1000), 0)
+        self.assertIn("TypeError", cw.load_all()[0]["error"])
+
+    def test_codex_is_typed_to_because_its_hooks_cannot_wake(self):
+        self.wait(at=1000, agent="codex")
+        cw.tick(now=1000)
+        self.assertEqual(len(self.sent("send")), 1)
+
+    def test_no_agent_means_a_notification(self):
+        self.wait(at=1000, agent="", session="")
+        cw.tick(now=1000)
+        self.assertEqual(len(self.sent("notify")), 1)
+
+    def test_failed_delivery_is_kept_and_retried_later(self):
+        self.wait(at=1000)
+        failing = subprocess.CompletedProcess([], 1, "", "socket closed")
+        with mock.patch.object(cw, "deliver", return_value=failing.stderr):
+            self.assertEqual(cw.tick(now=1000), 0)
+        (kept,) = cw.load_all()
+        self.assertEqual(kept["error"], "socket closed")
+        self.assertEqual(cw.tick(now=1001), 0, "backs off instead of retrying every tick")
+        self.assertEqual(cw.tick(now=1000 + cw.RETRY_AFTER + 1000), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,390 @@
+#!/usr/bin/env python3
+"""cmux-wake: let coding agents in cmux wait for a time or an event, then wake them."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+import uuid
+from datetime import datetime, timedelta
+from pathlib import Path
+
+__version__ = "0.1.0"
+
+STATE = Path(
+    os.environ.get("CMUX_WAKE_HOME")
+    or Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "cmux-wake"
+)
+CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "cmux-wake/config.json"
+WAITS, DONE, HEARTBEAT = STATE / "waits", STATE / "done", STATE / "heartbeat"
+
+CHECK_TIMEOUT = 60  # seconds one --when command may run
+RETRY_AFTER = 300  # seconds before a failed delivery is tried again
+STALE_AFTER = 120  # seconds without a tick before `list` warns
+
+# How to reach each agent. "message" uses cmux's hook-based delivery, which wakes an idle
+# session without typing. "type" types into the terminal, for agents whose hooks cannot wake.
+# {session}, {prompt} and {home} (the agent's config dir) are filled in. "resume" is an argv
+# list, or a string for a shell snippet; with a list, home_env carries the config dir.
+AGENTS = {
+    "claude": {
+        "deliver": "message",
+        "resume": ["claude", "--resume", "{session}", "{prompt}"],
+        "home_env": "CLAUDE_CONFIG_DIR",
+    },
+    "codex": {
+        "deliver": "type",
+        "resume": ["codex", "resume", "{session}", "{prompt}"],
+        "home_env": "CODEX_HOME",
+    },
+}
+
+
+def agents() -> dict:
+    """Built-in adapters, overridden per agent by the "agents" key of the config file."""
+    merged = {name: dict(spec) for name, spec in AGENTS.items()}
+    if CONFIG.exists():
+        for name, spec in json.loads(CONFIG.read_text()).get("agents", {}).items():
+            merged.setdefault(name, {}).update(spec)
+    return merged
+
+
+def cmux(*args: str) -> subprocess.CompletedProcess:
+    env = dict(os.environ, CMUX_QUIET="1")
+    return subprocess.run(["cmux", *args], capture_output=True, text=True, env=env)
+
+
+def cmux_json(*args: str):
+    result = cmux(*args, "--json")
+    try:
+        return json.loads(result.stdout) if result.returncode == 0 else None
+    except ValueError:
+        return None
+
+
+# --- parsing ---------------------------------------------------------------------------------
+
+
+def parse_duration(text: str) -> int:
+    """'90s', '5m', '2h30m', '1d' -> seconds."""
+    parts = re.findall(r"(\d+)([smhd])", text)
+    if not parts or "".join(n + u for n, u in parts) != text:
+        raise ValueError(f"not a duration: {text!r} (use e.g. 90s, 5m, 2h30m, 1d)")
+    return sum(int(n) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[u] for n, u in parts)
+
+
+def parse_at(text: str, now: datetime) -> datetime:
+    """'08:50' (next occurrence) or an ISO date-time such as '2026-12-02 08:50', local time."""
+    if re.fullmatch(r"\d{1,2}:\d{2}", text):
+        hour, minute = map(int, text.split(":"))
+        at = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        return at if at > now else at + timedelta(days=1)
+    try:
+        return datetime.fromisoformat(text)
+    except ValueError:
+        raise ValueError(f"not a time: {text!r} (use HH:MM or YYYY-MM-DD HH:MM)") from None
+
+
+# --- storage ---------------------------------------------------------------------------------
+
+
+def save(wait: dict) -> None:
+    WAITS.mkdir(parents=True, exist_ok=True)
+    path = WAITS / f"{wait['id']}.json"
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(wait, indent=2))
+    tmp.replace(path)
+
+
+def load_all() -> list[dict]:
+    waits = [json.loads(p.read_text()) for p in sorted(WAITS.glob("*.json"))]
+    return sorted(waits, key=lambda w: w.get("at") or w["created"])
+
+
+def finish(wait: dict) -> None:
+    DONE.mkdir(parents=True, exist_ok=True)
+    (WAITS / f"{wait['id']}.json").replace(DONE / f"{wait['id']}.json")
+    cmux("clear-status", f"wake-{wait['id']}", "--workspace", wait["workspace"])
+
+
+# --- describing a wait -----------------------------------------------------------------------
+
+
+def fmt_time(epoch: float) -> str:
+    return datetime.fromtimestamp(epoch).strftime("%a %d %b %H:%M")
+
+
+def waiting_on(wait: dict) -> str:
+    if wait.get("at"):
+        return fmt_time(wait["at"])
+    text = f"every {wait['every'] // 60}m: {wait['when']}"
+    return text if len(text) <= 60 else text[:59] + "…"
+
+
+def set_pill(wait: dict) -> None:
+    label = fmt_time(wait["at"]) if wait.get("at") else "event"
+    cmux(
+        "set-status", f"wake-{wait['id']}", f"{label} · {wait['note']}",
+        "--icon", "alarm", "--color", "#ff9500", "--workspace", wait["workspace"],
+    )  # fmt: skip
+
+
+# --- firing ----------------------------------------------------------------------------------
+
+
+def session_alive(wait: dict) -> bool:
+    data = cmux_json("sessions", "list", "--surface", wait["surface"]) or {}
+    return any(s.get("session_id") == wait["session"] and s.get("stored_pid_exists") for s in data.get("sessions", []))
+
+
+def fill(template: str, values: dict) -> str:
+    """Replace only our placeholders, so a shell snippet can keep its own braces (${var})."""
+    for key, value in values.items():
+        template = template.replace("{" + key + "}", value)
+    return template
+
+
+def resume_command(wait: dict, message: str) -> str:
+    spec = agents()[wait["agent"]]
+    values = {"session": wait["session"], "prompt": message, "home": wait.get("home", "")}
+    if isinstance(spec["resume"], str):  # a shell snippet: values are quoted, the rest is yours
+        return fill(spec["resume"], {k: shlex.quote(v) for k, v in values.items()})
+    command = " ".join(shlex.quote(fill(a, values)) for a in spec["resume"])
+    if wait.get("home") and spec.get("home_env"):
+        command = f"{spec['home_env']}={shlex.quote(wait['home'])} {command}"
+    return command
+
+
+def deliver(wait: dict, message: str) -> str | None:
+    """Wake the waiting session. Returns None on success, or what went wrong."""
+    spec = agents().get(wait["agent"])
+    if not spec:  # a plain shell, or an agent without an adapter: tell the human
+        result = cmux("notify", "--title", "cmux-wake", "--body", message, "--surface", wait["surface"])
+        return None if result.returncode == 0 else result.stderr.strip()
+
+    if session_alive(wait):
+        if spec["deliver"] == "message":
+            result = cmux("agent", "message", wait["surface"], "--from", "cmux-wake", "--", message)
+        else:
+            result = cmux("send", "--surface", wait["surface"], "--", message + "\n")
+        return None if result.returncode == 0 else result.stderr.strip() or result.stdout.strip()
+
+    # The session is gone (closed tab, crash, reboot): resume it where it lived, or in a new workspace.
+    command = resume_command(wait, message)
+    workspaces = (cmux_json("workspace", "list") or {}).get("workspaces", [])
+    if any(w.get("id") == wait["workspace"] for w in workspaces):
+        result = cmux(
+            "new-surface", "--workspace", wait["workspace"],
+            "--working-directory", wait["cwd"], "--command", command, "--focus", "false",
+        )  # fmt: skip
+    else:
+        result = cmux(
+            "new-workspace", "--name", wait["note"], "--cwd", wait["cwd"], "--command", command, "--focus", "false"
+        )
+    return None if result.returncode == 0 else result.stderr.strip() or result.stdout.strip()
+
+
+def fire(wait: dict, reason: str, now: float) -> bool:
+    message = f"[cmux-wake] {reason}. You asked to be woken for: {wait['prompt']}"
+    try:
+        error = deliver(wait, message)
+    except Exception as exc:  # one broken wait or adapter must not stop the ticker
+        error = f"{type(exc).__name__}: {exc}"
+    if error:
+        wait.update(error=error, retry_at=now + RETRY_AFTER)
+        save(wait)
+        return False
+    wait.pop("error", None)
+    wait.update(fired=now, reason=reason)
+    save(wait)
+    finish(wait)
+    return True
+
+
+def check(wait: dict, now: float) -> str | None:
+    """Returns why the wait is due, or None if it keeps waiting."""
+    if wait.get("retry_at", 0) > now:
+        return None
+    if wait.get("at"):
+        if now < wait["at"]:
+            return None
+        late = int(now - wait["at"])
+        return "The time is up" + (f" ({late // 60} min late, the ticker was not running)" if late > 300 else "")
+    if now < wait.get("next_check", 0):
+        return None
+    try:
+        result = subprocess.run(
+            wait["when"], shell=True, cwd=wait["cwd"], capture_output=True, text=True, timeout=CHECK_TIMEOUT
+        )
+        code, output = result.returncode, (result.stdout + result.stderr).strip()
+    except subprocess.TimeoutExpired:
+        code, output = -1, f"timed out after {CHECK_TIMEOUT}s"
+    except OSError as exc:  # e.g. the working directory was deleted
+        code, output = -1, str(exc)
+    wait.update(next_check=now + wait["every"], last_check=now, last_exit=code, last_output=output[-300:])
+    save(wait)
+    if code != 0:
+        return None
+    return f"The condition `{wait['when']}` is now true" + (f" (output: {output[-300:]})" if output else "")
+
+
+def tick(now: float | None = None) -> int:
+    now = now or time.time()
+    STATE.mkdir(parents=True, exist_ok=True)
+    HEARTBEAT.write_text(str(now))
+    fired = 0
+    for wait in load_all():
+        reason = check(wait, now)
+        if reason and fire(wait, reason, now):
+            fired += 1
+    return fired
+
+
+# --- commands --------------------------------------------------------------------------------
+
+
+def cmd_add(args) -> int:
+    now = datetime.now()
+    surface = args.surface or os.environ.get("CMUX_SURFACE_ID")
+    workspace = os.environ.get("CMUX_WORKSPACE_ID", "")
+    if not surface:
+        sys.exit("cmux-wake: not inside a cmux terminal (CMUX_SURFACE_ID is unset); pass --surface")
+
+    sessions = (cmux_json("sessions", "list", "--surface", surface) or {}).get("sessions", [])
+    session = next((s for s in sessions if s.get("active_for_surface")), {})
+    wait = {
+        "id": uuid.uuid4().hex[:6],
+        "created": time.time(),
+        "prompt": args.prompt,
+        "note": args.note or (args.prompt if len(args.prompt) <= 40 else args.prompt[:39] + "…"),
+        "surface": surface,
+        "workspace": session.get("workspace_id") or workspace,
+        "cwd": os.getcwd(),
+        "agent": session.get("agent", ""),
+        "session": session.get("session_id", ""),
+        "home": session.get("session_home") or "",
+    }
+    try:
+        if args.when:
+            wait.update(when=args.when, every=parse_duration(args.every))
+        elif args.at:
+            wait["at"] = parse_at(args.at, now).timestamp()
+        else:
+            wait["at"] = now.timestamp() + parse_duration(args.in_)
+    except ValueError as exc:
+        sys.exit(f"cmux-wake: {exc}")
+
+    save(wait)
+    set_pill(wait)
+    who = wait["agent"] or "no agent found here, so you get a notification"
+    print(f"{wait['id']}: waiting on {waiting_on(wait)} ({who})")
+    warn_if_no_ticker()
+    return 0
+
+
+def warn_if_no_ticker() -> None:
+    age = time.time() - HEARTBEAT.stat().st_mtime if HEARTBEAT.exists() else None
+    if age is None or age > STALE_AFTER:
+        print("warning: no ticker is running, so nothing will fire. Run `cmux-wake dock` once.", file=sys.stderr)
+
+
+def cmd_list(args) -> int:
+    waits = load_all()
+    if args.json:
+        print(json.dumps(waits, indent=2))
+        return 0
+    if not waits:
+        print("Nothing is waiting.")
+    titles = {w["id"]: w["title"] for w in (cmux_json("workspace", "list") or {}).get("workspaces", [])}
+    rows = [("ID", "WAITING ON", "NOTE", "WORKSPACE", "AGENT")] if waits else []
+    for w in waits:
+        status = waiting_on(w)
+        if w.get("error"):
+            status += f"  [delivery failed: {w['error']}]"
+        elif "last_exit" in w:
+            status += f"  [last check {fmt_time(w['last_check'])}: exit {w['last_exit']}]"
+        rows.append((w["id"], status, w["note"], titles.get(w["workspace"], "(closed)"), w["agent"] or "-"))
+    widths = [max(len(r[i]) for r in rows) for i in range(5)] if rows else []
+    for row in rows:
+        print("  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip())
+    warn_if_no_ticker()
+    return 0
+
+
+def cmd_rm(args) -> int:
+    for wait in load_all():
+        if wait["id"] == args.id:
+            finish(wait)
+            print(f"removed {args.id}")
+            return 0
+    sys.exit(f"cmux-wake: no wait with id {args.id}")
+
+
+def cmd_tick(args) -> int:
+    print(f"{tick()} fired")
+    return 0
+
+
+def cmd_watch(args) -> int:
+    interval = parse_duration(args.interval)
+    while True:
+        tick()
+        print("\033[2J\033[H", end="")  # clear the screen
+        print(f"cmux-wake · checked {datetime.now():%H:%M:%S} · every {args.interval}\n")
+        cmd_list(argparse.Namespace(json=False))
+        time.sleep(interval)
+
+
+def cmd_dock(args) -> int:
+    result = cmux("new-pane", "--placement", "dock", "--command", "cmux-wake watch")
+    print(result.stdout.strip() or result.stderr.strip())
+    return result.returncode
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="cmux-wake", description=__doc__)
+    parser.add_argument("--version", action="version", version=__version__)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    add = sub.add_parser("add", help="wait for a time or an event, then wake this session")
+    trigger = add.add_mutually_exclusive_group(required=True)
+    trigger.add_argument("--at", help="HH:MM (next occurrence) or 'YYYY-MM-DD HH:MM', local time")
+    trigger.add_argument("--in", dest="in_", metavar="DURATION", help="e.g. 45m, 2h30m, 1d")
+    trigger.add_argument("--when", metavar="COMMAND", help="shell command; the wait ends when it exits 0")
+    add.add_argument("--every", default="5m", help="how often to run --when (default: 5m)")
+    add.add_argument("--note", help="short label for the list and the sidebar pill")
+    add.add_argument("--surface", help="wake this cmux surface instead of the calling one")
+    add.add_argument("prompt", help="what the session should do when woken")
+    add.set_defaults(func=cmd_add)
+
+    ls = sub.add_parser("list", aliases=["ls"], help="show everything that is waiting")
+    ls.add_argument("--json", action="store_true")
+    ls.set_defaults(func=cmd_list)
+
+    rm = sub.add_parser("rm", help="cancel a wait")
+    rm.add_argument("id")
+    rm.set_defaults(func=cmd_rm)
+
+    sub.add_parser("tick", help="check every wait once").set_defaults(func=cmd_tick)
+
+    watch = sub.add_parser("watch", help="check on a loop and show the list (the ticker)")
+    watch.add_argument("--interval", default="30s")
+    watch.set_defaults(func=cmd_watch)
+
+    sub.add_parser("dock", help="open the ticker in the cmux Dock").set_defaults(func=cmd_dock)
+
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
