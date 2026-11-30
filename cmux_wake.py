@@ -215,9 +215,20 @@ def write_panel(now: float | None = None) -> None:
 # --- firing ----------------------------------------------------------------------------------
 
 
-def session_alive(wait: dict) -> bool:
-    data = cmux_json("sessions", "list", "--surface", wait["surface"]) or {}
-    return any(s.get("session_id") == wait["session"] and s.get("stored_pid_exists") for s in data.get("sessions", []))
+def live_surface(wait: dict) -> str | None:
+    """The surface the wait's session runs in now, or None if it runs nowhere.
+
+    Found by session, not by the wait's surface, so a session resumed in another tab is not resumed twice.
+    It must be the surface's active session, or a message would wake whichever one runs there now. cmux 0.65.2
+    reports stored_pid_exists null for some live sessions, so only false counts as gone.
+    """
+    data = cmux_json("sessions", "list", "--session", wait["session"]) or {}
+    running = (
+        s for s in data.get("sessions", [])
+        if s.get("session_id") == wait["session"] and s.get("active_for_surface")
+        and s.get("stored_pid_exists") is not False
+    )  # fmt: skip
+    return next((s.get("surface_id") for s in running), None)
 
 
 def fill(template: str, values: dict) -> str:
@@ -255,11 +266,12 @@ def deliver(wait: dict, message: str) -> str | None:
         result = cmux("notify", "--title", "cmux-wake", "--body", message, "--surface", wait["surface"])
         return None if result.returncode == 0 else result.stderr.strip()
 
-    if not wait.get("fresh") and session_alive(wait):
+    surface = None if wait.get("fresh") else live_surface(wait)  # --fresh never wakes its author
+    if surface:
         if spec["deliver"] == "message":
-            result = cmux("agent", "message", wait["surface"], "--from", "cmux-wake", "--", message)
+            result = cmux("agent", "message", surface, "--from", "cmux-wake", "--", message)
         else:
-            result = cmux("send", "--surface", wait["surface"], "--", message + "\n")
+            result = cmux("send", "--surface", surface, "--", message + "\n")
         return None if result.returncode == 0 else result.stderr.strip() or result.stdout.strip()
 
     # A --fresh wait, or the session is gone (closed tab, crash, reboot): start or resume it where
@@ -328,11 +340,17 @@ def tick(now: float | None = None) -> int:
     now = now or time.time()
     STATE.mkdir(parents=True, exist_ok=True)
     HEARTBEAT.write_text(str(now))
-    fired = 0
+    fired, woken = 0, set()
     for wait in load_all():
+        # One wake per session per tick: a session resumed just now is not running yet and would be resumed twice.
+        # ponytail: assumes a resumed session registers within one tick (30s); hold its waits longer if not.
+        if wait.get("session") in woken:
+            continue
         reason = check(wait, now)
         if reason and fire(wait, reason, now):
             fired += 1
+            if wait.get("session"):
+                woken.add(wait["session"])
     write_panel(now)
     return fired
 

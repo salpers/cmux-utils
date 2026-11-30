@@ -57,6 +57,8 @@ class Ticking(unittest.TestCase):
         self.enterContext(mock.patch.object(cw, "PANEL", home / "sidebars" / "cmux-wake.js"))
         self.calls = []
         self.alive = True
+        self.active = True
+        self.live_in = "surf1"
         self.has_session = True
         self.launch_dir = "/target"
         self.enterContext(mock.patch.object(cw, "cmux", self.fake_cmux))
@@ -72,11 +74,13 @@ class Ticking(unittest.TestCase):
         self.calls.append(args)
         if args[:2] == ("sessions", "list"):
             session = {
-                "session_id": "s1", "stored_pid_exists": self.alive, "active_for_surface": True, "agent": "claude",
-                "session_home": "/Users/me/.claude-work",
+                "session_id": "s1", "stored_pid_exists": self.alive, "active_for_surface": self.active,
+                "agent": "claude", "session_home": "/Users/me/.claude-work", "surface_id": self.live_in,
                 "workspace_id": "ws2", "launch_working_directory": self.launch_dir, "cwd": "/target/worktree",
             }  # fmt: skip
-            return ok(json.dumps({"sessions": [session] if self.has_session else []}))
+            wanted = {"--surface": session["surface_id"], "--session": session["session_id"]}  # exact filters
+            found = self.has_session and all(wanted.get(flag) == value for flag, value in zip(args[2::2], args[3::2]))
+            return ok(json.dumps({"sessions": [session] if found else []}))
         if args[:2] == ("workspace", "list"):
             return ok(json.dumps({"workspaces": [{"id": "ws1", "title": "Work"}]}))
         return ok()
@@ -142,6 +146,39 @@ class Ticking(unittest.TestCase):
         (wait,) = cw.load_all()
         self.assertEqual((wait["fresh"], wait["session"], wait["agent"]), (True, "", "claude"))
         self.assertEqual(wait["home"], "/Users/me/.claude-work")
+
+    def test_a_live_session_that_cmux_reports_without_a_pid_is_messaged_not_started_again(self):
+        self.alive = None  # cmux 0.65.2 reports stored_pid_exists null for some live sessions
+        self.wait(at=1000)
+        self.assertEqual(cw.tick(now=1000), 1)
+        self.assertEqual(len(self.sent("agent", "message")), 1)
+        self.assertEqual(self.sent("new-surface"), [])
+
+    def test_a_session_resumed_in_another_tab_is_woken_there_not_started_again(self):
+        self.live_in = "surf2"  # e.g. an earlier wait resumed it in a new tab
+        self.wait(at=1000)
+        cw.tick(now=1000)
+        (message,) = self.sent("agent", "message")
+        self.assertEqual(message[2], "surf2")
+        self.assertEqual(self.sent("new-surface"), [])
+
+    def test_a_session_no_longer_active_in_its_surface_is_resumed_not_messaged_there(self):
+        self.active = False  # another session runs in that surface now; a message would reach it
+        self.wait(at=1000)
+        cw.tick(now=1000)
+        self.assertEqual(self.sent("agent", "message"), [])
+        self.assertEqual(len(self.sent("new-surface")), 1)
+
+    def test_two_waits_for_one_closed_session_resume_it_once(self):
+        self.alive = False
+        self.wait(at=1000)
+        self.wait(id="def456", at=1000)
+        self.assertEqual(cw.tick(now=1000), 1)
+        self.assertEqual(len(self.sent("new-surface")), 1)
+        self.alive, self.live_in = True, "surf9"  # by the next tick it runs in its new tab
+        self.assertEqual(cw.tick(now=1030), 1)
+        self.assertEqual(self.sent("agent", "message")[0][2], "surf9")
+        self.assertEqual(len(self.sent("new-surface")), 1)
 
     def test_config_swaps_the_resume_command(self):
         cw.CONFIG.write_text(json.dumps({"agents": {"claude": {"resume": ["cc", "-r", "{session}", "{prompt}"]}}}))
@@ -244,6 +281,7 @@ class Ticking(unittest.TestCase):
         )  # fmt: skip
 
     def test_add_without_surface_keeps_the_directory_it_was_added_from(self):
+        self.live_in = "dock"  # the calling terminal's own session, started in another directory
         wait, caller = self.add_from_dock("--when", "true", "p")
         self.assertEqual(wait["cwd"], str(caller))
         self.assertNotIn("when_cwd", wait)

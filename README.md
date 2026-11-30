@@ -112,6 +112,8 @@ The ticker has to run inside cmux, because by default cmux only accepts commands
 
 The agent, its session id and its config directory (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`) come from `cmux sessions`, so a session with a non-default config directory resumes with the same one.
 
+When a wait fires, the session is looked up by its id, so a session that was resumed in another tab in the meantime, by you or by an earlier wait, gets the message there and is not started a second time. It counts as gone only when cmux reports that its process has exited. If several waits for one closed session come due together, the first resumes it and the others wake it on the next check.
+
 To start your agent through a wrapper, or to add another agent, override the adapter in `~/.config/cmux-wake/config.json`:
 
 ```json
