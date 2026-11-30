@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -28,6 +29,8 @@ PANEL = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "cm
 CHECK_TIMEOUT = 60  # seconds one --when command may run
 RETRY_AFTER = 300  # seconds before a failed delivery is tried again
 STALE_AFTER = 120  # seconds without a tick before `list` warns
+NUDGE_AFTER = 30  # seconds a message may stay queued for an idle session before it is nudged
+NUDGE = "[cmux-wake] A cmux message is waiting for you. Read your cmux inbox and act on it."
 
 # How to reach each agent. "message" uses cmux's hook-based delivery, which wakes an idle
 # session without typing. "type" types into the terminal, for agents whose hooks cannot wake.
@@ -98,9 +101,10 @@ def parse_at(text: str, now: datetime) -> datetime:
 # --- storage ---------------------------------------------------------------------------------
 
 
-def save(wait: dict) -> None:
-    WAITS.mkdir(parents=True, exist_ok=True)
-    path = WAITS / f"{wait['id']}.json"
+def save(wait: dict, folder: Path | None = None) -> None:
+    folder = folder or WAITS
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"{wait['id']}.json"
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(wait, indent=2))
     tmp.replace(path)
@@ -269,7 +273,9 @@ def deliver(wait: dict, message: str) -> str | None:
     surface = None if wait.get("fresh") else live_surface(wait)  # --fresh never wakes its author
     if surface:
         if spec["deliver"] == "message":
-            result = cmux("agent", "message", surface, "--from", "cmux-wake", "--", message)
+            result = cmux("agent", "message", surface, "--from", "cmux-wake", "--json", "--", message)
+            with contextlib.suppress(ValueError, KeyError, TypeError):  # kept so the ticker can nudge
+                wait["message"] = {"id": json.loads(result.stdout)["id"], "surface": surface}
         else:
             result = cmux("send", "--surface", surface, "--", message + "\n")
         return None if result.returncode == 0 else result.stderr.strip() or result.stdout.strip()
@@ -336,6 +342,29 @@ def check(wait: dict, now: float) -> str | None:
     return f"The condition `{wait['when']}` is now true" + (f" (output: {output[-300:]})" if output else "")
 
 
+def nudge(done: dict, now: float) -> None:
+    """Type a nudge into an idle session whose wake message is still queued.
+
+    cmux wakes an idle Claude session through a hook that gives up after 24 hours, so a message to a
+    session idle longer stays queued until someone types. Typing a prompt delivers it.
+    """
+    if now - done["fired"] < NUDGE_AFTER:
+        return
+    message = done["message"]
+    queued = cmux_json("agent", "inbox", "--surface", message["surface"], "--state", "queued")
+    if queued is not None and any(m.get("id") == message["id"] for m in queued.get("messages", [])):
+        sessions = (cmux_json("sessions", "list", "--surface", message["surface"]) or {}).get("sessions", [])
+        if not any(s.get("active_for_surface") and s.get("agent_lifecycle") == "idle" for s in sessions):
+            return  # running or needs input: its hook delivers the message when the turn ends
+        # cmux refuses while someone is typing there or a dialog is open: never --force, try next tick.
+        if cmux("send", "--surface", message["surface"], "--", NUDGE + "\n").returncode != 0:
+            return
+        done["nudged"] = now
+    # ponytail: an inbox that cannot be read (surface closed) ends the nudging, like a delivered message.
+    done.pop("message")
+    save(done, DONE)
+
+
 def tick(now: float | None = None) -> int:
     now = now or time.time()
     STATE.mkdir(parents=True, exist_ok=True)
@@ -351,6 +380,12 @@ def tick(now: float | None = None) -> int:
             fired += 1
             if wait.get("session"):
                 woken.add(wait["session"])
+    # ponytail: reads every done wait each tick; prune done/ or index pending nudges if it grows large.
+    for path in sorted(DONE.glob("*.json")):
+        done = json.loads(path.read_text())
+        if "message" in done:
+            with contextlib.suppress(Exception):  # a nudge must never stop the ticker; the next tick retries
+                nudge(done, now)
     write_panel(now)
     return fired
 
