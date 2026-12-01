@@ -61,6 +61,10 @@ class Ticking(unittest.TestCase):
         self.live_in = "surf1"
         self.has_session = True
         self.launch_dir = "/target"
+        self.lifecycle = "idle"
+        self.session_id = "s1"
+        self.queued = ["m1"]  # ids `agent inbox --state queued` lists
+        self.send_refused = False
         self.enterContext(mock.patch.object(cw, "cmux", self.fake_cmux))
 
     if not hasattr(unittest.TestCase, "enterContext"):  # Python < 3.11
@@ -74,15 +78,22 @@ class Ticking(unittest.TestCase):
         self.calls.append(args)
         if args[:2] == ("sessions", "list"):
             session = {
-                "session_id": "s1", "stored_pid_exists": self.alive, "active_for_surface": self.active,
+                "session_id": self.session_id, "stored_pid_exists": self.alive, "active_for_surface": self.active,
                 "agent": "claude", "session_home": "/Users/me/.claude-work", "surface_id": self.live_in,
                 "workspace_id": "ws2", "launch_working_directory": self.launch_dir, "cwd": "/target/worktree",
+                "agent_lifecycle": self.lifecycle,
             }  # fmt: skip
             wanted = {"--surface": session["surface_id"], "--session": session["session_id"]}  # exact filters
             found = self.has_session and all(wanted.get(flag) == value for flag, value in zip(args[2::2], args[3::2]))
             return ok(json.dumps({"sessions": [session] if found else []}))
         if args[:2] == ("workspace", "list"):
             return ok(json.dumps({"workspaces": [{"id": "ws1", "title": "Work"}]}))
+        if args[:2] == ("agent", "message"):
+            return ok(json.dumps({"id": "m1", "state": "queued"}))
+        if args[:2] == ("agent", "inbox"):
+            return ok(json.dumps({"messages": [{"id": i, "state": "queued"} for i in self.queued]}))
+        if args[0] == "send" and self.send_refused:
+            return subprocess.CompletedProcess([], 1, "", "Error: the prompt holds a draft")
         return ok()
 
     def wait(self, **extra):
@@ -253,6 +264,83 @@ class Ticking(unittest.TestCase):
         self.assertEqual(cw.PANEL.stat().st_mtime_ns, before)
         cw.tick(now=5000)
         self.assertNotIn("abc123", cw.PANEL.read_text())
+
+    # --- nudging a message that stays queued ------------------------------------------------
+
+    def nudges(self):
+        return self.sent("send", "--surface", "surf1", "--", cw.NUDGE + "\n")
+
+    def test_a_message_still_queued_for_an_idle_session_is_nudged_once_on_a_later_tick(self):
+        self.wait(at=1000)
+        cw.tick(now=1000)
+        self.assertEqual(self.nudges(), [], "not in the tick that sent it")
+        cw.tick(now=1010)
+        self.assertEqual(self.nudges(), [], "not before NUDGE_AFTER")
+        cw.tick(now=1030)
+        self.assertEqual(len(self.nudges()), 1)
+        cw.tick(now=1060)
+        self.assertEqual(len(self.nudges()), 1, "at most once per message")
+        done = json.loads((cw.DONE / "abc123.json").read_text())
+        self.assertEqual((done.get("message"), done["nudged"]), (None, 1030))
+
+    def test_a_refused_nudge_is_retried_on_the_next_tick_without_force(self):
+        self.wait(at=1000)
+        cw.tick(now=1000)
+        self.send_refused = True  # someone is typing in that prompt, or a dialog is open
+        cw.tick(now=1030)
+        self.assertEqual(len(self.nudges()), 1)
+        self.send_refused = False
+        cw.tick(now=1060)
+        self.assertEqual(len(self.nudges()), 2)
+        self.assertEqual([c for c in self.sent("send") if "--force" in c], [])
+
+    def test_a_running_session_is_never_nudged(self):
+        self.wait(at=1000)
+        cw.tick(now=1000)
+        for lifecycle in ("running", "needsInput"):
+            self.lifecycle = lifecycle
+            cw.tick(now=1030)
+        self.assertEqual(self.sent("send"), [])
+        self.assertIn("message", json.loads((cw.DONE / "abc123.json").read_text()), "still watched")
+
+    def test_a_session_busy_when_woken_is_left_to_cmux(self):
+        self.lifecycle = "running"  # cmux delivers at its next step, so a nudge could only race that
+        self.wait(at=1000)
+        cw.tick(now=1000)
+        self.lifecycle = "idle"
+        cw.tick(now=1030)
+        self.assertEqual(self.sent("send"), [])
+
+    def test_only_the_wakes_own_live_session_in_that_surface_is_nudged(self):
+        # cmux keeps an exited session listed as idle, and the plain shell left there would run the nudge.
+        for knob, gone in (("alive", False), ("alive", None), ("session_id", "s2"), ("live_in", "surf2")):
+            with self.subTest(**{knob: gone}):
+                self.alive, self.session_id, self.live_in = True, "s1", "surf1"
+                self.wait(id=f"{knob}{gone}", at=1000)
+                cw.tick(now=1000)
+                setattr(self, knob, gone)
+                cw.tick(now=1030)
+                self.assertEqual(self.sent("send"), [])
+                self.assertNotIn("message", json.loads((cw.DONE / f"{knob}{gone}.json").read_text()))
+
+    def test_one_nudge_per_surface_per_tick(self):
+        self.wait(at=1000)
+        self.wait(id="def456", at=1000)
+        cw.tick(now=1000)
+        cw.tick(now=1001)  # one wake per session per tick, so the second fires now
+        cw.tick(now=1031)
+        self.assertEqual(len(self.nudges()), 1, "the first nudge makes the session busy")
+
+    def test_a_message_delivered_meanwhile_is_not_nudged_and_no_longer_watched(self):
+        self.wait(at=1000)
+        cw.tick(now=1000)
+        self.queued = []
+        cw.tick(now=1030)
+        self.assertEqual(self.sent("send"), [])
+        self.assertNotIn("message", json.loads((cw.DONE / "abc123.json").read_text()))
+        looked = len(self.sent("agent", "inbox"))
+        cw.tick(now=1060)
+        self.assertEqual(len(self.sent("agent", "inbox")), looked)
 
     # --- waking another session ------------------------------------------------------------
 
