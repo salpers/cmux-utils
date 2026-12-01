@@ -126,7 +126,21 @@ class Ticking(unittest.TestCase):
         self.wait(at=1000, home="/Users/me/.claude work")
         cw.tick(now=1000)
         command = command_of(self.sent("new-surface")[0])
-        self.assertTrue(command.startswith("s='/Users/me/.claude work'; SEAT=${s##*/} wrapper -r s1 '[cmux-wake]"))
+        self.assertTrue(command.startswith("s='/Users/me/.claude work'; SEAT=${s##*/} wrapper -r s1 \"$(cat "))
+
+    def test_a_long_prompt_still_resumes_with_a_command_short_enough_to_type(self):
+        self.alive = False
+        self.wait(at=1000, prompt="Azure's meter; " * 200)
+        cw.tick(now=1000)
+        command = command_of(self.sent("new-surface")[0])
+        self.assertLess(len(command.encode()), 1024, "a terminal cuts a typed line at 1024 bytes")
+        argv = subprocess.run(
+            ["sh", "-c", command.replace("claude", "printf '%s\\n'", 1)], capture_output=True, text=True
+        )
+        self.assertEqual(
+            argv.stdout.splitlines()[-1],
+            "[cmux-wake] The time is up. You asked to be woken for: " + ("Azure's meter; " * 200).rstrip("\n"),
+        )
 
     def test_a_broken_adapter_fails_that_wait_without_stopping_the_ticker(self):
         cw.CONFIG.write_text(json.dumps({"agents": {"claude": {"resume": 42}}}))

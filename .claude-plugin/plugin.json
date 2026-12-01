@@ -1,6 +1,6 @@
 {
   "name": "cmux-wake",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Teaches Claude Code to schedule its own wake-ups with cmux-wake, at a time or when an event happens",
   "repository": "https://github.com/salpers/cmux-wake",
   "license": "MIT",

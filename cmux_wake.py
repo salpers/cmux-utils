@@ -15,7 +15,7 @@ import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 STATE = Path(
     os.environ.get("CMUX_WAKE_HOME")
@@ -225,13 +225,21 @@ def fill(template: str, values: dict) -> str:
 
 
 def resume_command(wait: dict, message: str) -> str:
+    """The command cmux types into the new terminal. The prompt goes through a file: a terminal
+    takes at most 1024 bytes of typed input per line, and a longer command is cut off mid-quote."""
     spec = agents()[wait["agent"]]
-    values = {"session": wait["session"], "prompt": message, "home": wait.get("home", "")}
+    path = STATE / "prompts" / f"{wait['id']}.txt"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(message)
+    values = {"session": shlex.quote(wait["session"]), "home": shlex.quote(wait.get("home", ""))}
+    values["prompt"] = f'"$(cat {shlex.quote(str(path))})"'
     if isinstance(spec["resume"], str):  # a shell snippet: values are quoted, the rest is yours
-        return fill(spec["resume"], {k: shlex.quote(v) for k, v in values.items()})
-    command = " ".join(shlex.quote(fill(a, values)) for a in spec["resume"])
+        return fill(spec["resume"], values)
+    command = " ".join(
+        fill(a, values) if a in ("{session}", "{prompt}", "{home}") else shlex.quote(a) for a in spec["resume"]
+    )
     if wait.get("home") and spec.get("home_env"):
-        command = f"{spec['home_env']}={shlex.quote(wait['home'])} {command}"
+        command = f"{spec['home_env']}={values['home']} {command}"
     return command
 
 
