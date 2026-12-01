@@ -50,6 +50,8 @@ cmux-wake add --at "2026-12-02 08:50" "<prompt>"
 cmux-wake add --in 2h30m "<prompt>"
 cmux-wake add --when "<command>" --every 10m "<prompt>"   # ends when the command exits 0
 cmux-wake add --fresh --when "<command>" "<prompt>"       # hand it to a new session instead
+cmux-wake add --surface <surface-id> --in 5m "<prompt>"   # wake the session in another surface
+cmux-wake add --surface <surface-id> --session <session-id> --in 5m "<prompt>"   # and resume it if it has exited
 
 cmux-wake list
 cmux-wake rm <id>
@@ -64,6 +66,10 @@ A `--when` command runs in the directory where the wait was added, at most once 
 --when "test -e /tmp/export-done"                                 # a file appeared
 --when "curl -fsS https://example.com/health"                     # a service is up
 ```
+
+`--surface <id>` adds the wait for the session in another cmux surface, for example from a script in the Dock. The wait then belongs to that session: its agent, session id, config directory, workspace and the directory it was started in (where it is resumed) come from `cmux sessions list --surface <id>`, and only what that surface has no record of falls back to the terminal that ran `add`. A `--when` command still runs where the wait was added.
+
+When a Claude Code session exits cleanly, cmux forgets it, so `--surface` alone finds nothing to resume and the wait can only notify. If you know the session id, pass `--session <id>` as well. With no record for that surface, the wait resumes that session with `claude --resume` in the directory `add` ran in (so run it from the session's directory), with the `CLAUDE_CONFIG_DIR` and workspace of the terminal that ran `add`. If the surface does have a record and it names a different session, `add` refuses rather than wake the session that is there now. If it names the same session, `--session` changes nothing.
 
 ### Hand a wait to a fresh session
 
@@ -105,6 +111,10 @@ The ticker has to run inside cmux, because by default cmux only accepts commands
 | none (plain shell) | a cmux notification for you | the same | the same |
 
 The agent, its session id and its config directory (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`) come from `cmux sessions`, so a session with a non-default config directory resumes with the same one.
+
+cmux wakes an idle Claude Code session through a hook that gives up after 24 hours, so a message to a session that has been idle longer stays queued until someone types there. When `cmux-wake` messages an idle session, it keeps the message id on the finished wait, and from 30 seconds after delivery each check looks it up in `cmux agent inbox`. If it is still queued and the same session is still alive and idle in that surface, it types one line into the terminal (`cmux send`) that tells the agent to read its inbox, and submitting that line delivers the message. A session that is working or waiting on input is left alone, because cmux delivers at its next step. A session that has exited or left that surface is never typed into, because the shell left there would run the line as a command. If `cmux send` refuses because someone is typing there or a dialog is open, it is not forced and the next check tries again. Each message is nudged at most once, each surface at most once per check, and a message that was delivered in the meantime is not nudged at all.
+
+When a wait fires, the session is looked up by its id, so a session that was resumed in another tab in the meantime, by you or by an earlier wait, gets the message there and is not started a second time. It counts as gone only when cmux reports that its process has exited. If several waits for one closed session come due together, the first resumes it and the others wake it on the next check.
 
 To start your agent through a wrapper, or to add another agent, override the adapter in `~/.config/cmux-wake/config.json`:
 

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -15,7 +16,7 @@ import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 
-__version__ = "0.3.1"
+__version__ = "0.4.0"
 
 STATE = Path(
     os.environ.get("CMUX_WAKE_HOME")
@@ -28,6 +29,8 @@ PANEL = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "cm
 CHECK_TIMEOUT = 60  # seconds one --when command may run
 RETRY_AFTER = 300  # seconds before a failed delivery is tried again
 STALE_AFTER = 120  # seconds without a tick before `list` warns
+NUDGE_AFTER = 30  # seconds a message may stay queued for an idle session before it is nudged
+NUDGE = "[cmux-wake] A cmux message is waiting for you. Read your cmux inbox and act on it."
 
 # How to reach each agent. "message" uses cmux's hook-based delivery, which wakes an idle
 # session without typing. "type" types into the terminal, for agents whose hooks cannot wake.
@@ -98,9 +101,10 @@ def parse_at(text: str, now: datetime) -> datetime:
 # --- storage ---------------------------------------------------------------------------------
 
 
-def save(wait: dict) -> None:
-    WAITS.mkdir(parents=True, exist_ok=True)
-    path = WAITS / f"{wait['id']}.json"
+def save(wait: dict, folder: Path | None = None) -> None:
+    folder = folder or WAITS
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"{wait['id']}.json"
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(wait, indent=2))
     tmp.replace(path)
@@ -215,9 +219,20 @@ def write_panel(now: float | None = None) -> None:
 # --- firing ----------------------------------------------------------------------------------
 
 
-def session_alive(wait: dict) -> bool:
-    data = cmux_json("sessions", "list", "--surface", wait["surface"]) or {}
-    return any(s.get("session_id") == wait["session"] and s.get("stored_pid_exists") for s in data.get("sessions", []))
+def live_session(wait: dict) -> dict:
+    """The record of the wait's session where it runs now (surface_id, agent_lifecycle), or {} if it runs nowhere.
+
+    Found by session, not by the wait's surface, so a session resumed in another tab is not resumed twice.
+    It must be the surface's active session, or a message would wake whichever one runs there now. cmux 0.65.2
+    reports stored_pid_exists null for some live sessions, so only false counts as gone.
+    """
+    data = cmux_json("sessions", "list", "--session", wait["session"]) or {}
+    running = (
+        s for s in data.get("sessions", [])
+        if s.get("session_id") == wait["session"] and s.get("active_for_surface")
+        and s.get("stored_pid_exists") is not False
+    )  # fmt: skip
+    return next(running, {})
 
 
 def fill(template: str, values: dict) -> str:
@@ -255,11 +270,17 @@ def deliver(wait: dict, message: str) -> str | None:
         result = cmux("notify", "--title", "cmux-wake", "--body", message, "--surface", wait["surface"])
         return None if result.returncode == 0 else result.stderr.strip()
 
-    if not wait.get("fresh") and session_alive(wait):
+    session = {} if wait.get("fresh") else live_session(wait)  # --fresh never wakes its author
+    surface = session.get("surface_id")
+    if surface:
         if spec["deliver"] == "message":
-            result = cmux("agent", "message", wait["surface"], "--from", "cmux-wake", "--", message)
+            result = cmux("agent", "message", surface, "--from", "cmux-wake", "--json", "--", message)
+            # Kept so the ticker can nudge an idle session. A busy one reads it at its next step or turn end.
+            if session.get("agent_lifecycle") == "idle":
+                with contextlib.suppress(ValueError, KeyError, TypeError):
+                    wait["message"] = {"id": json.loads(result.stdout)["id"], "surface": surface}
         else:
-            result = cmux("send", "--surface", wait["surface"], "--", message + "\n")
+            result = cmux("send", "--surface", surface, "--", message + "\n")
         return None if result.returncode == 0 else result.stderr.strip() or result.stdout.strip()
 
     # A --fresh wait, or the session is gone (closed tab, crash, reboot): start or resume it where
@@ -308,8 +329,9 @@ def check(wait: dict, now: float) -> str | None:
     if now < wait.get("next_check", 0):
         return None
     try:
+        cwd = wait.get("when_cwd") or wait["cwd"]  # when_cwd: added for another session, from elsewhere
         result = subprocess.run(
-            wait["when"], shell=True, cwd=wait["cwd"], capture_output=True, text=True, timeout=CHECK_TIMEOUT
+            wait["when"], shell=True, cwd=cwd, capture_output=True, text=True, timeout=CHECK_TIMEOUT
         )
         code, output = result.returncode, (result.stdout + result.stderr).strip()
     except subprocess.TimeoutExpired:
@@ -323,15 +345,56 @@ def check(wait: dict, now: float) -> str | None:
     return f"The condition `{wait['when']}` is now true" + (f" (output: {output[-300:]})" if output else "")
 
 
+def nudge(done: dict, now: float) -> bool:
+    """Type a nudge into an idle session whose wake message is still queued. Returns whether it typed.
+
+    cmux wakes an idle Claude session through a hook that gives up after 24 hours, so a message to a
+    session idle longer stays queued until someone types. Typing a prompt delivers it.
+    """
+    if now - done["fired"] < NUDGE_AFTER:
+        return False
+    message, typed = done["message"], False
+    queued = cmux_json("agent", "inbox", "--surface", message["surface"], "--state", "queued")
+    if queued is not None and any(m.get("id") == message["id"] for m in queued.get("messages", [])):
+        # Only into the wake's own session, still alive in that surface. cmux keeps an exited session listed as
+        # active and idle, and the plain shell left there would run the line as a command; an unknown pid is gone too.
+        session = live_session(done)
+        if session.get("surface_id") == message["surface"] and session.get("stored_pid_exists") is True:
+            if session.get("agent_lifecycle") != "idle":
+                return False  # running or needs input: cmux delivers the message at its next step
+            # cmux refuses while someone is typing there or a dialog is open: never --force, try next tick.
+            if cmux("send", "--surface", message["surface"], "--", NUDGE + "\n").returncode != 0:
+                return False
+            done["nudged"], typed = now, True
+    # ponytail: an unreadable inbox (surface closed) or a session that left ends the nudging, like a delivery.
+    done.pop("message")
+    save(done, DONE)
+    return typed
+
+
 def tick(now: float | None = None) -> int:
     now = now or time.time()
     STATE.mkdir(parents=True, exist_ok=True)
     HEARTBEAT.write_text(str(now))
-    fired = 0
+    fired, woken = 0, set()
     for wait in load_all():
+        # One wake per session per tick: a session resumed just now is not running yet and would be resumed twice.
+        # ponytail: assumes a resumed session registers within one tick (30s); hold its waits longer if not.
+        if wait.get("session") in woken:
+            continue
         reason = check(wait, now)
         if reason and fire(wait, reason, now):
             fired += 1
+            if wait.get("session"):
+                woken.add(wait["session"])
+    # ponytail: reads every done wait each tick; prune done/ or index pending nudges if it grows large.
+    typed = set()  # one nudge per surface per tick: after the first, that session is busy
+    for path in sorted(DONE.glob("*.json")):
+        with contextlib.suppress(Exception):  # a nudge must never stop the ticker; the next tick retries
+            done = json.loads(path.read_text())
+            surface = done.get("message", {}).get("surface")
+            if surface and surface not in typed and nudge(done, now):
+                typed.add(surface)
     write_panel(now)
     return fired
 
@@ -348,6 +411,18 @@ def cmd_add(args) -> int:
 
     sessions = (cmux_json("sessions", "list", "--surface", surface) or {}).get("sessions", [])
     session = next((s for s in sessions if s.get("active_for_surface")), {})
+    if args.session and args.fresh:  # --fresh starts a new session, so a named one would be dropped
+        sys.exit("cmux-wake: --session resumes a session and --fresh starts a new one; pass one of them")
+    if args.session and session and session.get("session_id") != args.session:
+        # Never let a named session hijack a different one that now lives in that surface.
+        sys.exit(f"cmux-wake: surface {surface} has session {session.get('session_id')!r}, not {args.session!r}")
+    if args.session and not session:  # the agent exited cleanly and cmux dropped its record
+        # ponytail: Claude only; add --agent when a caller names another agent's session.
+        home_env = agents()["claude"].get("home_env")
+        session = {"session_id": args.session, "agent": "claude", "session_home": os.environ.get(home_env or "", "")}
+    here = os.getcwd()
+    # Another session resumes where it was started, which is where its agent keeps it, not where it is now.
+    started_in = args.surface and (session.get("launch_working_directory") or session.get("cwd"))
     wait = {
         "id": uuid.uuid4().hex[:6],
         "created": time.time(),
@@ -355,7 +430,7 @@ def cmd_add(args) -> int:
         "note": args.note or (args.prompt if len(args.prompt) <= 40 else args.prompt[:39] + "…"),
         "surface": surface,
         "workspace": session.get("workspace_id") or workspace,
-        "cwd": os.getcwd(),
+        "cwd": started_in or here,  # where a closed session is resumed
         "agent": session.get("agent", ""),
         "session": session.get("session_id", ""),
         "home": session.get("session_home") or "",
@@ -365,6 +440,8 @@ def cmd_add(args) -> int:
     try:
         if args.when:
             wait.update(when=args.when, every=parse_duration(args.every))
+            if here != wait["cwd"]:  # the condition runs where the wait was added
+                wait["when_cwd"] = here
         elif args.at:
             wait["at"] = parse_at(args.at, now).timestamp()
         else:
@@ -463,7 +540,8 @@ def main(argv: list[str] | None = None) -> int:
     trigger.add_argument("--when", metavar="COMMAND", help="shell command; the wait ends when it exits 0")
     add.add_argument("--every", default="5m", help="how often to run --when (default: 5m)")
     add.add_argument("--note", help="short label for the list and the sidebar pill")
-    add.add_argument("--surface", help="wake this cmux surface instead of the calling one")
+    add.add_argument("--surface", help="wake the session in this cmux surface instead of the calling one")
+    add.add_argument("--session", help="the Claude session to resume if the surface has no record of it")
     add.add_argument("--fresh", action="store_true", help="start a new agent session instead of waking this one")
     add.add_argument("prompt", help="what the session should do when woken")
     add.set_defaults(func=cmd_add)
