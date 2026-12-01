@@ -15,7 +15,7 @@ import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 STATE = Path(
     os.environ.get("CMUX_WAKE_HOME")
