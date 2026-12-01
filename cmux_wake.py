@@ -15,7 +15,7 @@ import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 
 STATE = Path(
     os.environ.get("CMUX_WAKE_HOME")
@@ -31,17 +31,20 @@ STALE_AFTER = 120  # seconds without a tick before `list` warns
 
 # How to reach each agent. "message" uses cmux's hook-based delivery, which wakes an idle
 # session without typing. "type" types into the terminal, for agents whose hooks cannot wake.
-# {session}, {prompt} and {home} (the agent's config dir) are filled in. "resume" is an argv
-# list, or a string for a shell snippet; with a list, home_env carries the config dir.
+# {session}, {prompt} and {home} (the agent's config dir) are filled in. "resume" continues a
+# session, "start" opens a new one for a --fresh wait. Each is an argv list, or a string for a
+# shell snippet; with a list, home_env carries the config dir.
 AGENTS = {
     "claude": {
         "deliver": "message",
         "resume": ["claude", "--resume", "{session}", "{prompt}"],
+        "start": ["claude", "{prompt}"],
         "home_env": "CLAUDE_CONFIG_DIR",
     },
     "codex": {
         "deliver": "type",
         "resume": ["codex", "resume", "{session}", "{prompt}"],
+        "start": ["codex", "{prompt}"],
         "home_env": "CODEX_HOME",
     },
 }
@@ -224,19 +227,21 @@ def fill(template: str, values: dict) -> str:
     return template
 
 
-def resume_command(wait: dict, message: str) -> str:
-    """The command cmux types into the new terminal. The prompt goes through a file: a terminal
-    takes at most 1024 bytes of typed input per line, and a longer command is cut off mid-quote."""
+def launch_command(wait: dict, message: str) -> str:
+    """The command cmux types into the new terminal: "start" for a --fresh wait, else "resume".
+    The prompt goes through a file: a terminal takes at most 1024 bytes of typed input per line,
+    and a longer command is cut off mid-quote."""
     spec = agents()[wait["agent"]]
+    template = spec["start"] if wait.get("fresh") else spec["resume"]
     path = STATE / "prompts" / f"{wait['id']}.txt"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(message)
     values = {"session": shlex.quote(wait["session"]), "home": shlex.quote(wait.get("home", ""))}
     values["prompt"] = f'"$(cat {shlex.quote(str(path))})"'
-    if isinstance(spec["resume"], str):  # a shell snippet: values are quoted, the rest is yours
-        return fill(spec["resume"], values)
+    if isinstance(template, str):  # a shell snippet: values are quoted, the rest is yours
+        return fill(template, values)
     command = " ".join(
-        fill(a, values) if a in ("{session}", "{prompt}", "{home}") else shlex.quote(a) for a in spec["resume"]
+        fill(a, values) if a in ("{session}", "{prompt}", "{home}") else shlex.quote(a) for a in template
     )
     if wait.get("home") and spec.get("home_env"):
         command = f"{spec['home_env']}={values['home']} {command}"
@@ -250,15 +255,16 @@ def deliver(wait: dict, message: str) -> str | None:
         result = cmux("notify", "--title", "cmux-wake", "--body", message, "--surface", wait["surface"])
         return None if result.returncode == 0 else result.stderr.strip()
 
-    if session_alive(wait):
+    if not wait.get("fresh") and session_alive(wait):
         if spec["deliver"] == "message":
             result = cmux("agent", "message", wait["surface"], "--from", "cmux-wake", "--", message)
         else:
             result = cmux("send", "--surface", wait["surface"], "--", message + "\n")
         return None if result.returncode == 0 else result.stderr.strip() or result.stdout.strip()
 
-    # The session is gone (closed tab, crash, reboot): resume it where it lived, or in a new workspace.
-    command = resume_command(wait, message)
+    # A --fresh wait, or the session is gone (closed tab, crash, reboot): start or resume it where
+    # the wait was added, or in a new workspace if that one is closed too.
+    command = launch_command(wait, message)
     workspaces = (cmux_json("workspace", "list") or {}).get("workspaces", [])
     if any(w.get("id") == wait["workspace"] for w in workspaces):
         result = cmux(
@@ -273,7 +279,8 @@ def deliver(wait: dict, message: str) -> str | None:
 
 
 def fire(wait: dict, reason: str, now: float) -> bool:
-    message = f"[cmux-wake] {reason}. You asked to be woken for: {wait['prompt']}"
+    asked = "Another session left this for you" if wait.get("fresh") else "You asked to be woken for"
+    message = f"[cmux-wake] {reason}. {asked}: {wait['prompt']}"
     try:
         error = deliver(wait, message)
     except Exception as exc:  # one broken wait or adapter must not stop the ticker
@@ -353,6 +360,8 @@ def cmd_add(args) -> int:
         "session": session.get("session_id", ""),
         "home": session.get("session_home") or "",
     }
+    if args.fresh:  # keep the agent and config dir, but start a new session instead of this one
+        wait.update(fresh=True, session="")
     try:
         if args.when:
             wait.update(when=args.when, every=parse_duration(args.every))
@@ -367,6 +376,8 @@ def cmd_add(args) -> int:
     set_pill(wait)
     write_panel(float(HEARTBEAT.read_text()) if HEARTBEAT.exists() else 0)
     who = wait["agent"] or "no agent found here, so you get a notification"
+    if wait.get("fresh") and wait["agent"]:
+        who += ", in a fresh session"
     print(f"{wait['id']}: waiting on {waiting_on(wait)} ({who})")
     warn_if_no_ticker()
     return 0
@@ -453,6 +464,7 @@ def main(argv: list[str] | None = None) -> int:
     add.add_argument("--every", default="5m", help="how often to run --when (default: 5m)")
     add.add_argument("--note", help="short label for the list and the sidebar pill")
     add.add_argument("--surface", help="wake this cmux surface instead of the calling one")
+    add.add_argument("--fresh", action="store_true", help="start a new agent session instead of waking this one")
     add.add_argument("prompt", help="what the session should do when woken")
     add.set_defaults(func=cmd_add)
 
