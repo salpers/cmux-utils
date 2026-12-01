@@ -112,6 +112,28 @@ class Ticking(unittest.TestCase):
         self.assertTrue(command_of(call).startswith("CLAUDE_CONFIG_DIR=/Users/me/.claude-work claude --resume s1 "))
         self.assertEqual(self.sent("agent", "message"), [])
 
+    def test_fresh_wait_starts_a_new_session_even_while_its_author_is_running(self):
+        self.wait(at=1000, fresh=True, session="", home="/Users/me/.claude-work")
+        self.assertEqual(cw.tick(now=1000), 1)
+        self.assertEqual(self.sent("agent", "message"), [], "the session that added it is left alone")
+        (call,) = self.sent("new-surface")
+        self.assertIn("ws1", call)
+        command = command_of(call)
+        self.assertTrue(command.startswith('CLAUDE_CONFIG_DIR=/Users/me/.claude-work claude "$(cat '))
+        self.assertNotIn("--resume", command)
+        prompt = (cw.STATE / "prompts" / "abc123.txt").read_text()
+        self.assertEqual(prompt, "[cmux-wake] The time is up. Another session left this for you: run the revert")
+
+    def test_add_fresh_keeps_the_agent_but_not_the_session(self):
+        sessions = {"sessions": [{"session_id": "s1", "active_for_surface": True, "agent": "claude",
+                                  "workspace_id": "ws1", "session_home": "/Users/me/.claude-work"}]}  # fmt: skip
+        self.fake_cmux = lambda *a: ok(json.dumps(sessions)) if a[:2] == ("sessions", "list") else ok()
+        with mock.patch.object(cw, "cmux", self.fake_cmux), mock.patch.dict("os.environ", CMUX_SURFACE_ID="surf1"):
+            cw.main(["add", "--in", "1h", "--fresh", "check on review feedback"])
+        (wait,) = cw.load_all()
+        self.assertEqual((wait["fresh"], wait["session"], wait["agent"]), (True, "", "claude"))
+        self.assertEqual(wait["home"], "/Users/me/.claude-work")
+
     def test_config_swaps_the_resume_command(self):
         cw.CONFIG.write_text(json.dumps({"agents": {"claude": {"resume": ["cc", "-r", "{session}", "{prompt}"]}}}))
         self.alive = False

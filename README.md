@@ -49,6 +49,7 @@ cmux-wake add --at 08:50 "<prompt>"                  # next 08:50, local time
 cmux-wake add --at "2026-12-02 08:50" "<prompt>"
 cmux-wake add --in 2h30m "<prompt>"
 cmux-wake add --when "<command>" --every 10m "<prompt>"   # ends when the command exits 0
+cmux-wake add --fresh --when "<command>" "<prompt>"       # hand it to a new session instead
 
 cmux-wake list
 cmux-wake rm <id>
@@ -64,6 +65,17 @@ A `--when` command runs in the directory where the wait was added, at most once 
 --when "curl -fsS https://example.com/health"                     # a service is up
 ```
 
+### Hand a wait to a fresh session
+
+By default a wait wakes the session that added it. With `--fresh` it starts a new session of the same agent instead, in a new tab of the same workspace, and leaves the session that added it alone. Use it to branch work off: "once review feedback lands on #123, have someone address it" while you carry on here.
+
+```sh
+cmux-wake add --fresh --when "gh pr view 123 --json reviews -q '.reviews | length' | grep -qv '^0$'" \
+  "Review feedback landed on PR #123 in ~/git/app. Read every comment, fix what is right, push."
+```
+
+The new session starts with only the prompt, so write it for a reader who has no context. It keeps the config directory of the session that added it. `--surface` still works with `--fresh`: the new session then takes its agent, config directory and workspace from that surface.
+
 ## The panel and the ticker
 
 `cmux-wake dock` does two things. It starts the ticker, `cmux-wake watch`, in a cmux Dock terminal, where it checks the clock and the conditions every 30 seconds. And it shows the waiting sessions as a panel in the right sidebar (the Custom button), each with a countdown. Click a row to jump to its session.
@@ -74,11 +86,11 @@ The ticker has to run inside cmux, because by default cmux only accepts commands
 
 ## Agents
 
-| Agent | Session is running | Session is gone |
-| --- | --- | --- |
-| Claude Code | `cmux agent message`, delivered through cmux's hooks without typing into the terminal | `claude --resume <id> "<prompt>"` in a new tab of the same workspace |
-| Codex | typed into the terminal, because its hooks cannot wake an idle session | `codex resume <id> "<prompt>"` in a new tab |
-| none (plain shell) | a cmux notification for you | the same |
+| Agent | Session is running | Session is gone | `--fresh` |
+| --- | --- | --- | --- |
+| Claude Code | `cmux agent message`, delivered through cmux's hooks without typing into the terminal | `claude --resume <id> "<prompt>"` in a new tab of the same workspace | `claude "<prompt>"` in a new tab |
+| Codex | typed into the terminal, because its hooks cannot wake an idle session | `codex resume <id> "<prompt>"` in a new tab | `codex "<prompt>"` in a new tab |
+| none (plain shell) | a cmux notification for you | the same | the same |
 
 The agent, its session id and its config directory (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`) come from `cmux sessions`, so a session with a non-default config directory resumes with the same one.
 
@@ -87,13 +99,13 @@ To start your agent through a wrapper, or to add another agent, override the ada
 ```json
 {
   "agents": {
-    "claude": { "resume": ["my-wrapper", "--resume", "{session}", "{prompt}"] },
+    "claude": { "resume": ["my-wrapper", "--resume", "{session}", "{prompt}"], "start": ["my-wrapper", "{prompt}"] },
     "myagent": { "deliver": "type", "resume": "myagent --profile \"$(basename {home})\" --continue {session} {prompt}" }
   }
 }
 ```
 
-`deliver` is `message` (cmux hooks) or `type` (keystrokes). `resume` is an argument list, or a string when you need a shell snippet. `{session}`, `{prompt}` and `{home}` (the config directory, empty for the default one) are filled in, already quoted in a string. Keys you leave out keep their defaults.
+`deliver` is `message` (cmux hooks) or `type` (keystrokes). `resume` continues a session and `start` opens a new one for `--fresh`; an agent you add needs `start` only if you use `--fresh` with it. Each is an argument list, or a string when you need a shell snippet. `{session}`, `{prompt}` and `{home}` (the config directory, empty for the default one) are filled in, already quoted in a string. Keys you leave out keep their defaults.
 
 ## Limits
 
