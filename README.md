@@ -67,7 +67,7 @@ A `--when` command runs in the directory where the wait was added, at most once 
 
 ### Hand a wait to a fresh session
 
-By default a wait wakes the session that added it. With `--fresh` it starts a new session of the same agent instead, in a new tab of the same workspace, and leaves the session that added it alone. Use it to branch work off: "once review feedback lands on #123, have someone address it" while you carry on here.
+By default a wait wakes the session that added it, and that is what agents use unless told otherwise. With `--fresh` it starts a new session of the same agent instead, in a new tab of the same workspace, and leaves the session that added it alone. Use it to branch work off: "once review feedback lands on #123, have someone address it" while you carry on here, or when the follow-up has nothing to do with the session's own task, such as a scheduled sweep that filed an upstream issue.
 
 ```sh
 cmux-wake add --fresh --when "gh pr view 123 --json reviews -q '.reviews | length' | grep -qv '^0$'" \
@@ -75,6 +75,18 @@ cmux-wake add --fresh --when "gh pr view 123 --json reviews -q '.reviews | lengt
 ```
 
 The new session starts with only the prompt, so write it for a reader who has no context. It keeps the config directory of the session that added it. `--surface` still works with `--fresh`: the new session then takes its agent, config directory and workspace from that surface.
+
+### Keep watching
+
+A wait fires once. To follow something over time, such as every new comment on an issue, the woken session adds the next wait itself before it finishes. The condition compares against the last value the session saw, so it fires on the next change and not on the one just handled:
+
+```sh
+# true once the issue was updated after 10:00, the last update this session handled
+cmux-wake add --when "gh issue view 123 -R org/repo --json updatedAt -q .updatedAt | grep -qvx 2026-12-01T10:00:00Z" \
+  --every 15m --note "org/repo#123" "<what to do, and to re-add this wait with the new updatedAt>"
+```
+
+Combined with `--fresh`, the first change starts a new session, and from then on that session re-adds plain waits and so wakes itself. The session that added the first wait is never woken. The chain ends when a session decides it is done (the issue is closed) and adds no further wait, and the panel then no longer lists it.
 
 ## The panel and the ticker
 
