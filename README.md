@@ -160,7 +160,7 @@ Waits are plain JSON files in `~/.local/state/cmux-utils/waits/`, so you can rea
 A long-running agent session holds a few hundred MB while it sits idle. `cmux-park` stops the agent's process and keeps its cmux tab. The tab shows the last screen of the session and a "parked" line, and its title gets a `⏸` in front. Scroll and read as long as you like. The first key you press resumes the session with its full history, and the title comes back.
 
 ```console
-cmux-park now                      # park the session that runs this (the park skill does this for /park)
+cmux-park now                      # park the session that runs this
 cmux-park now <surface-id>         # park the session in another cmux surface; the 8 characters sweep prints are enough
 cmux-park sweep --dry-run          # show which sessions have been idle long enough
 cmux-park sweep                    # park them
@@ -168,6 +168,8 @@ cmux-park sweep --older 3d         # with another idle time than the configured 
 cmux-park list                     # what is parked, with the command that resumes each by hand
 cmux-park pin <surface-id>         # never park this one; unpin undoes it
 ```
+
+In a Claude Code session inside cmux, type `/park`. The plugin's command runs without a model turn: it saves the screen, exits the session and leaves the tab parked. Install the plugin as shown under [Install](#install).
 
 A session is not parked while it is working, waits for your input, has background work, has text in its prompt, or is pinned. `now --force` overrides that for one session. Idle time counts from the agent's last answer in its transcript, so sessions that cmux merely resumed after a restart still count as idle.
 

@@ -5,7 +5,7 @@
     {
       "name": "cmux-utils",
       "source": "./",
-      "description": "Teaches Claude Code to schedule its own wake-ups with cmux-wake and to park itself with cmux-park"
+      "description": "cmux-wake skill: schedule your own wake-ups. /park command: free an idle session's memory and keep its cmux tab"
     }
   ]
 }
