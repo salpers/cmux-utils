@@ -118,12 +118,36 @@ def is_agent(pid: int, agent: str) -> bool:
     return os.path.basename(command.strip()) == agent
 
 
-def park(session: dict) -> str:
-    """Stop the session's process and leave the waiter in its tab. Returns what happened."""
+def gone(pid: int, seconds: float) -> bool:
+    for _ in range(int(seconds * 4)):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.25)
+    return False
+
+
+def background() -> None:
+    """Go on in a process of our own, so the agent that started us can exit without taking us along."""
+    if os.fork():
+        sys.exit(0)
+    os.setsid()
+    devnull = os.open(os.devnull, os.O_RDWR)
+    for fd in (0, 1, 2):
+        os.dup2(devnull, fd)
+
+
+def park(session: dict, on_exit: bool = False) -> str:
+    """Stop the session's process and leave the waiter in its tab. Returns what happened.
+
+    on_exit: the agent exits by itself (the /park command), so wait for that in the background instead of stopping it.
+    """
     sid, surface, pid = session["session_id"], session["surface_id"], session["pid"]
     if not is_agent(pid, session["agent"]):
         return f"pid {pid} is not {session['agent']}, left alone"
     PARKED.mkdir(parents=True, exist_ok=True)
+    # Taken before the agent exits: Claude Code clears the screen when it does.
     capture = core.cmux("read-screen", "--surface", surface, "--lines", str(settings()["lines"])).stdout
     (PARKED / f"{sid}.txt").write_text(capture.rstrip() + "\n")
     title = tab_title(surface)
@@ -135,16 +159,14 @@ def park(session: dict) -> str:
     }  # fmt: skip
     (PARKED / f"{sid}.json").write_text(json.dumps(record, indent=2))
 
-    os.kill(pid, signal.SIGTERM)  # the agent exits cleanly on TERM; its transcript is already on disk
-    for _ in range(40):
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            break
-        time.sleep(0.25)
+    if on_exit:
+        print("parking once the session has exited", flush=True)
+        background()
     else:
+        os.kill(pid, signal.SIGTERM)  # the agent exits cleanly on TERM; its transcript is already on disk
+    if not gone(pid, 60 if on_exit else 10):
         forget(sid)
-        return "still running after 10 s, left alone"
+        return "still running, left alone"
     time.sleep(1)  # let the shell draw its prompt
     # The shell runs the resume command, not the waiter, so it may be a shell function or snippet.
     line = f" cmux-park wait {shlex.quote(sid)} && {resume}\n"
@@ -213,16 +235,16 @@ def cmd_now(args) -> int:
         return found[0] if found else None
 
     session = find()
-    if session and runs_under(session["pid"]):
+    if session and not args.on_exit and runs_under(session["pid"]):
         surface = session["surface_id"]
         detach_until_idle(surface)
         session = find()
     if not session:
         sys.exit(f"cmux-park: no running agent session in surface {surface}")
-    why = "" if args.force else refusal(session)
+    why = "" if args.force or args.on_exit else refusal(session)
     if why:
         sys.exit(f"cmux-park: not parked: {why} (--force parks anyway)")
-    print(park(session))
+    print(park(session, on_exit=args.on_exit))
     return 0
 
 
@@ -282,6 +304,9 @@ def main(argv: list[str] | None = None) -> int:
     now = sub.add_parser("now", help="park one session now (default: the one that runs this)")
     now.add_argument("surface", nargs="?", help="cmux surface id of the session to park")
     now.add_argument("--force", action="store_true", help="park even if it is busy, pinned or has text in its prompt")
+    now.add_argument(
+        "--on-exit", action="store_true", help="do not stop the agent: it is exiting by itself (the /park command)"
+    )
     now.set_defaults(func=cmd_now)
 
     sweep = sub.add_parser("sweep", help="park every session that has been idle long enough")

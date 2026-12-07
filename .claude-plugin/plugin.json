@@ -1,7 +1,7 @@
 {
   "name": "cmux-utils",
-  "version": "0.6.1",
-  "description": "Teaches Claude Code to schedule its own wake-ups with cmux-wake and to park itself with cmux-park",
+  "version": "0.7.0",
+  "description": "cmux-wake skill: schedule your own wake-ups. /park command: free an idle session's memory and keep its cmux tab",
   "repository": "https://github.com/salpers/cmux-utils",
   "license": "MIT",
   "keywords": ["cmux", "scheduler", "wake"]

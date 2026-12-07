@@ -119,6 +119,20 @@ class Parking(unittest.TestCase):
                 park.main(["now", "77AC"])
         self.assertIn("matches 2 sessions", str(ambiguous.exception))
 
+    def test_on_exit_waits_for_the_agent_to_leave_instead_of_stopping_it(self):
+        gone = mock.Mock(side_effect=[None, ProcessLookupError])  # still there once, then gone; never a TERM
+        with (
+            mock.patch.object(park.os, "kill", gone),
+            mock.patch.object(park, "is_agent", return_value=True),
+            mock.patch.object(park, "background") as background,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(park.park(self.session(), on_exit=True), "parked")
+        background.assert_called_once()
+        self.assertNotIn(park.signal.SIGTERM, [c.args[1] for c in gone.call_args_list])
+        self.assertEqual((park.PARKED / "s1.txt").read_text(), "⏺ done\n❯\n")  # taken before the agent left
+        self.assertTrue(self.sent("send")[0][-1].startswith(" cmux-park wait s1 && "))
+
     def test_a_reused_pid_is_never_signalled(self):
         with mock.patch.object(park.os, "kill") as kill, mock.patch.object(park, "is_agent", return_value=False):
             self.assertIn("left alone", park.park(self.session()))
