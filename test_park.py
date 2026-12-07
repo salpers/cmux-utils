@@ -105,6 +105,20 @@ class Parking(unittest.TestCase):
         self.assertEqual((record["session"], record["title"]), ("s1", "fix the build"))
         self.assertEqual((park.PARKED / "s1.txt").read_text(), "⏺ done\n❯\n")
 
+    def test_now_takes_the_short_surface_id_that_sweep_prints(self):
+        live = [self.session(surface_id="77AC3A97-0000"), self.session(surface_id="77AC0000-0000", session_id="s2")]
+        with (
+            mock.patch.object(park, "live_sessions", return_value=live),
+            mock.patch.object(park, "runs_under", return_value=False),
+            mock.patch.object(park, "park", return_value="parked") as parked,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(park.main(["now", "77ac3a97"]), 0)
+            self.assertEqual(parked.call_args[0][0]["surface_id"], "77AC3A97-0000")
+            with self.assertRaises(SystemExit) as ambiguous:
+                park.main(["now", "77AC"])
+        self.assertIn("matches 2 sessions", str(ambiguous.exception))
+
     def test_a_reused_pid_is_never_signalled(self):
         with mock.patch.object(park.os, "kill") as kill, mock.patch.object(park, "is_agent", return_value=False):
             self.assertIn("left alone", park.park(self.session()))

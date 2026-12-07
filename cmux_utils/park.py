@@ -206,10 +206,15 @@ def cmd_now(args) -> int:
         sys.exit("cmux-park: not inside a cmux terminal (CMUX_SURFACE_ID is unset); pass a surface id")
 
     def find():
-        return next((s for s in live_sessions() if s["surface_id"] == surface), None)
+        # A surface id may be shortened to any unique beginning, such as the 8 characters `sweep` prints.
+        found = [s for s in live_sessions() if s["surface_id"].lower().startswith(surface.lower())]
+        if len(found) > 1:
+            sys.exit(f"cmux-park: {surface} matches {len(found)} sessions; give more of the surface id")
+        return found[0] if found else None
 
     session = find()
     if session and runs_under(session["pid"]):
+        surface = session["surface_id"]
         detach_until_idle(surface)
         session = find()
     if not session:

@@ -161,7 +161,7 @@ A long-running agent session holds a few hundred MB while it sits idle. `cmux-pa
 
 ```console
 cmux-park now                      # park the session that runs this (the park skill does this for /park)
-cmux-park now <surface-id>         # park the session in another cmux surface
+cmux-park now <surface-id>         # park the session in another cmux surface; the 8 characters sweep prints are enough
 cmux-park sweep --dry-run          # show which sessions have been idle long enough
 cmux-park sweep                    # park them
 cmux-park sweep --older 3d         # with another idle time than the configured one
