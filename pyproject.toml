@@ -10,6 +10,7 @@ keywords = ["cmux", "claude-code", "codex", "coding-agents", "scheduler"]
 
 [project.scripts]
 cmux-wake = "cmux_utils.wake:main"
+cmux-park = "cmux_utils.park:main"
 
 [build-system]
 requires = ["hatchling"]

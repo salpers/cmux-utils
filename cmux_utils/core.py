@@ -37,12 +37,15 @@ AGENTS = {
 }
 
 
+def config() -> dict:
+    return json.loads(CONFIG.read_text()) if CONFIG.exists() else {}
+
+
 def agents() -> dict:
     """Built-in adapters, overridden per agent by the "agents" key of the config file."""
     merged = {name: dict(spec) for name, spec in AGENTS.items()}
-    if CONFIG.exists():
-        for name, spec in json.loads(CONFIG.read_text()).get("agents", {}).items():
-            merged.setdefault(name, {}).update(spec)
+    for name, spec in config().get("agents", {}).items():
+        merged.setdefault(name, {}).update(spec)
     return merged
 
 
