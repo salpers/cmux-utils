@@ -7,96 +7,26 @@ import argparse
 import contextlib
 import json
 import os
-import re
 import shlex
 import subprocess
 import sys
 import time
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 
-__version__ = "0.4.0"
+from . import __version__, core
+from .core import fill, parse_at, parse_duration
 
-STATE = Path(
-    os.environ.get("CMUX_WAKE_HOME")
-    or Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "cmux-wake"
-)
-CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "cmux-wake/config.json"
+STATE = core.STATE
 WAITS, DONE, HEARTBEAT = STATE / "waits", STATE / "done", STATE / "heartbeat"
-PANEL = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "cmux/sidebars/cmux-wake.js"
+PANEL = core.CONFIG_HOME / "cmux/sidebars/cmux-utils.js"
 
 CHECK_TIMEOUT = 60  # seconds one --when command may run
 RETRY_AFTER = 300  # seconds before a failed delivery is tried again
 STALE_AFTER = 120  # seconds without a tick before `list` warns
 NUDGE_AFTER = 30  # seconds a message may stay queued for an idle session before it is nudged
 NUDGE = "[cmux-wake] A cmux message is waiting for you. Read your cmux inbox and act on it."
-
-# How to reach each agent. "message" uses cmux's hook-based delivery, which wakes an idle
-# session without typing. "type" types into the terminal, for agents whose hooks cannot wake.
-# {session}, {prompt} and {home} (the agent's config dir) are filled in. "resume" continues a
-# session, "start" opens a new one for a --fresh wait. Each is an argv list, or a string for a
-# shell snippet; with a list, home_env carries the config dir.
-AGENTS = {
-    "claude": {
-        "deliver": "message",
-        "resume": ["claude", "--resume", "{session}", "{prompt}"],
-        "start": ["claude", "{prompt}"],
-        "home_env": "CLAUDE_CONFIG_DIR",
-    },
-    "codex": {
-        "deliver": "type",
-        "resume": ["codex", "resume", "{session}", "{prompt}"],
-        "start": ["codex", "{prompt}"],
-        "home_env": "CODEX_HOME",
-    },
-}
-
-
-def agents() -> dict:
-    """Built-in adapters, overridden per agent by the "agents" key of the config file."""
-    merged = {name: dict(spec) for name, spec in AGENTS.items()}
-    if CONFIG.exists():
-        for name, spec in json.loads(CONFIG.read_text()).get("agents", {}).items():
-            merged.setdefault(name, {}).update(spec)
-    return merged
-
-
-def cmux(*args: str) -> subprocess.CompletedProcess:
-    env = dict(os.environ, CMUX_QUIET="1")
-    return subprocess.run(["cmux", *args], capture_output=True, text=True, env=env)
-
-
-def cmux_json(*args: str):
-    result = cmux(*args, "--json")
-    try:
-        return json.loads(result.stdout) if result.returncode == 0 else None
-    except ValueError:
-        return None
-
-
-# --- parsing ---------------------------------------------------------------------------------
-
-
-def parse_duration(text: str) -> int:
-    """'90s', '5m', '2h30m', '1d' -> seconds."""
-    parts = re.findall(r"(\d+)([smhd])", text)
-    if not parts or "".join(n + u for n, u in parts) != text:
-        raise ValueError(f"not a duration: {text!r} (use e.g. 90s, 5m, 2h30m, 1d)")
-    return sum(int(n) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[u] for n, u in parts)
-
-
-def parse_at(text: str, now: datetime) -> datetime:
-    """'08:50' (next occurrence) or an ISO date-time such as '2026-12-02 08:50', local time."""
-    if re.fullmatch(r"\d{1,2}:\d{2}", text):
-        hour, minute = map(int, text.split(":"))
-        at = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-        return at if at > now else at + timedelta(days=1)
-    try:
-        return datetime.fromisoformat(text)
-    except ValueError:
-        raise ValueError(f"not a time: {text!r} (use HH:MM or YYYY-MM-DD HH:MM)") from None
-
 
 # --- storage ---------------------------------------------------------------------------------
 
@@ -118,7 +48,7 @@ def load_all() -> list[dict]:
 def finish(wait: dict) -> None:
     DONE.mkdir(parents=True, exist_ok=True)
     (WAITS / f"{wait['id']}.json").replace(DONE / f"{wait['id']}.json")
-    cmux("clear-status", f"wake-{wait['id']}", "--workspace", wait["workspace"])
+    core.cmux("clear-status", f"wake-{wait['id']}", "--workspace", wait["workspace"])
 
 
 # --- describing a wait -----------------------------------------------------------------------
@@ -137,7 +67,7 @@ def waiting_on(wait: dict) -> str:
 
 def set_pill(wait: dict) -> None:
     label = fmt_time(wait["at"]) if wait.get("at") else "event"
-    cmux(
+    core.cmux(
         "set-status", f"wake-{wait['id']}", f"{label} · {wait['note']}",
         "--icon", "alarm", "--color", "#ff9500", "--workspace", wait["workspace"],
     )  # fmt: skip
@@ -226,7 +156,7 @@ def live_session(wait: dict) -> dict:
     It must be the surface's active session, or a message would wake whichever one runs there now. cmux 0.65.2
     reports stored_pid_exists null for some live sessions, so only false counts as gone.
     """
-    data = cmux_json("sessions", "list", "--session", wait["session"]) or {}
+    data = core.cmux_json("sessions", "list", "--session", wait["session"]) or {}
     running = (
         s for s in data.get("sessions", [])
         if s.get("session_id") == wait["session"] and s.get("active_for_surface")
@@ -235,18 +165,11 @@ def live_session(wait: dict) -> dict:
     return next(running, {})
 
 
-def fill(template: str, values: dict) -> str:
-    """Replace only our placeholders, so a shell snippet can keep its own braces (${var})."""
-    for key, value in values.items():
-        template = template.replace("{" + key + "}", value)
-    return template
-
-
 def launch_command(wait: dict, message: str) -> str:
     """The command cmux types into the new terminal: "start" for a --fresh wait, else "resume".
     The prompt goes through a file: a terminal takes at most 1024 bytes of typed input per line,
     and a longer command is cut off mid-quote."""
-    spec = agents()[wait["agent"]]
+    spec = core.agents()[wait["agent"]]
     template = spec["start"] if wait.get("fresh") else spec["resume"]
     path = STATE / "prompts" / f"{wait['id']}.txt"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -265,35 +188,35 @@ def launch_command(wait: dict, message: str) -> str:
 
 def deliver(wait: dict, message: str) -> str | None:
     """Wake the waiting session. Returns None on success, or what went wrong."""
-    spec = agents().get(wait["agent"])
+    spec = core.agents().get(wait["agent"])
     if not spec:  # a plain shell, or an agent without an adapter: tell the human
-        result = cmux("notify", "--title", "cmux-wake", "--body", message, "--surface", wait["surface"])
+        result = core.cmux("notify", "--title", "cmux-wake", "--body", message, "--surface", wait["surface"])
         return None if result.returncode == 0 else result.stderr.strip()
 
     session = {} if wait.get("fresh") else live_session(wait)  # --fresh never wakes its author
     surface = session.get("surface_id")
     if surface:
         if spec["deliver"] == "message":
-            result = cmux("agent", "message", surface, "--from", "cmux-wake", "--json", "--", message)
+            result = core.cmux("agent", "message", surface, "--from", "cmux-wake", "--json", "--", message)
             # Kept so the ticker can nudge an idle session. A busy one reads it at its next step or turn end.
             if session.get("agent_lifecycle") == "idle":
                 with contextlib.suppress(ValueError, KeyError, TypeError):
                     wait["message"] = {"id": json.loads(result.stdout)["id"], "surface": surface}
         else:
-            result = cmux("send", "--surface", surface, "--", message + "\n")
+            result = core.cmux("send", "--surface", surface, "--", message + "\n")
         return None if result.returncode == 0 else result.stderr.strip() or result.stdout.strip()
 
     # A --fresh wait, or the session is gone (closed tab, crash, reboot): start or resume it where
     # the wait was added, or in a new workspace if that one is closed too.
     command = launch_command(wait, message)
-    workspaces = (cmux_json("workspace", "list") or {}).get("workspaces", [])
+    workspaces = (core.cmux_json("workspace", "list") or {}).get("workspaces", [])
     if any(w.get("id") == wait["workspace"] for w in workspaces):
-        result = cmux(
+        result = core.cmux(
             "new-surface", "--workspace", wait["workspace"],
             "--working-directory", wait["cwd"], "--command", command, "--focus", "false",
         )  # fmt: skip
     else:
-        result = cmux(
+        result = core.cmux(
             "new-workspace", "--name", wait["note"], "--cwd", wait["cwd"], "--command", command, "--focus", "false"
         )
     return None if result.returncode == 0 else result.stderr.strip() or result.stdout.strip()
@@ -354,7 +277,7 @@ def nudge(done: dict, now: float) -> bool:
     if now - done["fired"] < NUDGE_AFTER:
         return False
     message, typed = done["message"], False
-    queued = cmux_json("agent", "inbox", "--surface", message["surface"], "--state", "queued")
+    queued = core.cmux_json("agent", "inbox", "--surface", message["surface"], "--state", "queued")
     if queued is not None and any(m.get("id") == message["id"] for m in queued.get("messages", [])):
         # Only into the wake's own session, still alive in that surface. cmux keeps an exited session listed as
         # active and idle, and the plain shell left there would run the line as a command; an unknown pid is gone too.
@@ -363,7 +286,7 @@ def nudge(done: dict, now: float) -> bool:
             if session.get("agent_lifecycle") != "idle":
                 return False  # running or needs input: cmux delivers the message at its next step
             # cmux refuses while someone is typing there or a dialog is open: never --force, try next tick.
-            if cmux("send", "--surface", message["surface"], "--", NUDGE + "\n").returncode != 0:
+            if core.cmux("send", "--surface", message["surface"], "--", NUDGE + "\n").returncode != 0:
                 return False
             done["nudged"], typed = now, True
     # ponytail: an unreadable inbox (surface closed) or a session that left ends the nudging, like a delivery.
@@ -409,7 +332,7 @@ def cmd_add(args) -> int:
     if not surface:
         sys.exit("cmux-wake: not inside a cmux terminal (CMUX_SURFACE_ID is unset); pass --surface")
 
-    sessions = (cmux_json("sessions", "list", "--surface", surface) or {}).get("sessions", [])
+    sessions = (core.cmux_json("sessions", "list", "--surface", surface) or {}).get("sessions", [])
     session = next((s for s in sessions if s.get("active_for_surface")), {})
     if args.session and args.fresh:  # --fresh starts a new session, so a named one would be dropped
         sys.exit("cmux-wake: --session resumes a session and --fresh starts a new one; pass one of them")
@@ -418,7 +341,7 @@ def cmd_add(args) -> int:
         sys.exit(f"cmux-wake: surface {surface} has session {session.get('session_id')!r}, not {args.session!r}")
     if args.session and not session:  # the agent exited cleanly and cmux dropped its record
         # ponytail: Claude only; add --agent when a caller names another agent's session.
-        home_env = agents()["claude"].get("home_env")
+        home_env = core.agents()["claude"].get("home_env")
         session = {"session_id": args.session, "agent": "claude", "session_home": os.environ.get(home_env or "", "")}
     here = os.getcwd()
     # Another session resumes where it was started, which is where its agent keeps it, not where it is now.
@@ -476,7 +399,7 @@ def cmd_list(args) -> int:
         return 0
     if not waits:
         print("Nothing is waiting.")
-    titles = {w["id"]: w["title"] for w in (cmux_json("workspace", "list") or {}).get("workspaces", [])}
+    titles = {w["id"]: w["title"] for w in (core.cmux_json("workspace", "list") or {}).get("workspaces", [])}
     rows = [("ID", "WAITING ON", "NOTE", "WORKSPACE", "AGENT")] if waits else []
     for w in waits:
         status = waiting_on(w)
@@ -521,9 +444,9 @@ def cmd_dock(args) -> int:
     write_panel()
     result = subprocess.CompletedProcess([], 0, "", "")
     if not ticker_running():  # a second ticker would wake every session twice
-        result = cmux("new-pane", "--placement", "dock", "--command", "cmux-wake watch", "--focus", "false")
+        result = core.cmux("new-pane", "--placement", "dock", "--command", "cmux-wake watch", "--focus", "false")
     if result.returncode == 0:  # the Dock keeps ticking behind the panel
-        result = cmux("right-sidebar", "set", "custom", PANEL.stem, "--no-focus")
+        result = core.cmux("right-sidebar", "set", "custom", PANEL.stem, "--no-focus")
     print(result.stdout.strip() or result.stderr.strip())
     return result.returncode
 

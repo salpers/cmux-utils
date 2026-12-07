@@ -1,7 +1,23 @@
-# cmux-wake
+# cmux-utils
 
-[![CI](https://github.com/salpers/cmux-wake/actions/workflows/ci.yml/badge.svg)](https://github.com/salpers/cmux-wake/actions/workflows/ci.yml)
+[![CI](https://github.com/salpers/cmux-utils/actions/workflows/ci.yml/badge.svg)](https://github.com/salpers/cmux-utils/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+Tools for coding-agent sessions in [cmux](https://cmux.com). One package, one command per tool:
+
+- [`cmux-wake`](#cmux-wake): let a session wait for a time or an event, then wake it.
+
+Upgrading from `cmux-wake` 0.4: the package, the state and config folders and the panel file were renamed. Stop the ticker, then run
+
+```console
+uv tool uninstall cmux-wake && uv tool install git+https://github.com/salpers/cmux-utils
+mv ~/.local/state/cmux-wake ~/.local/state/cmux-utils
+mv ~/.config/cmux-wake ~/.config/cmux-utils      # only if you have a config.json
+rm ~/.config/cmux/sidebars/cmux-wake.js
+cmux-wake dock
+```
+
+## cmux-wake
 
 Tell a coding agent in [cmux](https://cmux.com) to come back later, at a time or when something happens. `cmux-wake` wakes the session when the wait is over and lists every session that is waiting.
 
@@ -27,15 +43,15 @@ With `cmux-wake` the waits live outside the sessions. A condition is a shell com
 Needs macOS, cmux 0.65 or newer and Python 3.9 or newer (the system Python works).
 
 ```sh
-uv tool install git+https://github.com/salpers/cmux-wake   # or pipx install, same URL
+uv tool install git+https://github.com/salpers/cmux-utils   # or pipx install, same URL
 cmux-wake dock                                             # start the ticker and show the panel
 ```
 
 Then teach your agents. In Claude Code:
 
 ```
-/plugin marketplace add salpers/cmux-wake
-/plugin install cmux-wake@cmux-wake
+/plugin marketplace add salpers/cmux-utils
+/plugin install cmux-utils@cmux-utils
 ```
 
 For any other agent, copy [`skills/cmux-wake/SKILL.md`](skills/cmux-wake/SKILL.md) into its skills folder or paste it into `AGENTS.md`.
@@ -98,7 +114,7 @@ Combined with `--fresh`, the first change starts a new session, and from then on
 
 `cmux-wake dock` does two things. It starts the ticker, `cmux-wake watch`, in a cmux Dock terminal, where it checks the clock and the conditions every 30 seconds. And it shows the waiting sessions as a panel in the right sidebar (the Custom button), each with a countdown. Click a row to jump to its session.
 
-The panel is a [cmux custom sidebar](https://cmux.com/docs/custom-sidebars), which is a beta feature of cmux. Such a sidebar cannot read files, so `cmux-wake` writes the waits into `~/.config/cmux/sidebars/cmux-wake.js` and rewrites that file whenever they change. The panel turns red when the ticker has stopped.
+The panel is a [cmux custom sidebar](https://cmux.com/docs/custom-sidebars), which is a beta feature of cmux. Such a sidebar cannot read files, so `cmux-wake` writes the waits into `~/.config/cmux/sidebars/cmux-utils.js` and rewrites that file whenever they change. The panel turns red when the ticker has stopped.
 
 The ticker has to run inside cmux, because by default cmux only accepts commands from its own terminals. Nothing fires while it is not running, so `add` and `list` warn you when the last check is more than two minutes old. A wait that came due in the meantime fires on the next check and says how late it is.
 
@@ -116,7 +132,7 @@ cmux wakes an idle Claude Code session through a hook that gives up after 24 hou
 
 When a wait fires, the session is looked up by its id, so a session that was resumed in another tab in the meantime, by you or by an earlier wait, gets the message there and is not started a second time. It counts as gone only when cmux reports that its process has exited. If several waits for one closed session come due together, the first resumes it and the others wake it on the next check.
 
-To start your agent through a wrapper, or to add another agent, override the adapter in `~/.config/cmux-wake/config.json`:
+To start your agent through a wrapper, or to add another agent, override the adapter in `~/.config/cmux-utils/config.json`:
 
 ```json
 {
@@ -136,18 +152,18 @@ To start your agent through a wrapper, or to add another agent, override the ada
 - A condition that never becomes true waits until you `rm` it. The list shows its last exit code.
 - Codex support is written from its documentation and has not been tested against a live Codex session.
 
-Waits are plain JSON files in `~/.local/state/cmux-wake/waits/`, so you can read or delete one by hand.
+Waits are plain JSON files in `~/.local/state/cmux-utils/waits/`, so you can read or delete one by hand.
 
 ## Development
 
-The whole tool is [`cmux_wake.py`](cmux_wake.py), standard library only.
+The code is the [`cmux_utils`](cmux_utils) package, standard library only: `core.py` holds what the tools share (paths, agent adapters, calls into cmux), `wake.py` is `cmux-wake`.
 
 ```sh
 python3 -m unittest
 ruff check . && ruff format --check .
 ```
 
-To release, bump the version in `pyproject.toml`, `cmux_wake.py` and `.claude-plugin/plugin.json`. Once that is on `main`, CI tags it and publishes the GitHub release.
+To release, bump the version in `pyproject.toml`, `cmux_utils/__init__.py` and `.claude-plugin/plugin.json`. Once that is on `main`, CI tags it and publishes the GitHub release.
 
 ## License
 
