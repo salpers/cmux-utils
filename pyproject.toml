@@ -1,6 +1,6 @@
 [project]
 name = "cmux-utils"
-version = "0.5.0"
+version = "0.6.0"
 description = "Tools for coding-agent sessions in cmux: wait for a time or an event, then wake them"
 readme = "README.md"
 license = "MIT"

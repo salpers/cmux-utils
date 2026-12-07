@@ -1,6 +1,6 @@
 {
   "name": "cmux-utils",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Teaches Claude Code to schedule its own wake-ups with cmux-wake and to park itself with cmux-park",
   "repository": "https://github.com/salpers/cmux-utils",
   "license": "MIT",
