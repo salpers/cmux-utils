@@ -5,7 +5,7 @@
     {
       "name": "cmux-utils",
       "source": "./",
-      "description": "Teaches Claude Code to schedule its own wake-ups with cmux-wake, at a time or when an event happens"
+      "description": "Teaches Claude Code to schedule its own wake-ups with cmux-wake and to park itself with cmux-park"
     }
   ]
 }

@@ -6,6 +6,7 @@
 Tools for coding-agent sessions in [cmux](https://cmux.com). One package, one command per tool:
 
 - [`cmux-wake`](#cmux-wake): let a session wait for a time or an event, then wake it.
+- [`cmux-park`](#cmux-park): stop an idle session to free its memory, keep its tab, resume it on a keypress.
 
 Upgrading from `cmux-wake` 0.4: the package, the state and config folders and the panel file were renamed. Stop the ticker, then run
 
@@ -154,9 +155,37 @@ To start your agent through a wrapper, or to add another agent, override the ada
 
 Waits are plain JSON files in `~/.local/state/cmux-utils/waits/`, so you can read or delete one by hand.
 
+## cmux-park
+
+A long-running agent session holds a few hundred MB while it sits idle. `cmux-park` stops the agent's process and keeps its cmux tab. The tab shows the last screen of the session and a "parked" line, and its title gets a `⏸` in front. Scroll and read as long as you like. The first key you press resumes the session with its full history, and the title comes back.
+
+```console
+cmux-park now                      # park the session that runs this (the park skill does this for /park)
+cmux-park now <surface-id>         # park the session in another cmux surface
+cmux-park sweep --dry-run          # show which sessions have been idle long enough
+cmux-park sweep                    # park them
+cmux-park sweep --older 3d         # with another idle time than the configured one
+cmux-park list                     # what is parked, with the command that resumes each by hand
+cmux-park pin <surface-id>         # never park this one; unpin undoes it
+```
+
+A session is not parked while it is working, waits for your input, has background work, has text in its prompt, or is pinned. `now --force` overrides that for one session. Idle time counts from the agent's last answer in its transcript, so sessions that cmux merely resumed after a restart still count as idle.
+
+The session is resumed with the `resume` command of its agent, the same adapter `cmux-wake` uses (see [Agents](#agents)), so a wrapper you configured there is used here too. The idle time and the number of screen lines kept are set in `~/.config/cmux-utils/config.json`:
+
+```json
+{ "park": { "older": "12h", "lines": 100 } }
+```
+
+Limits:
+
+- Claude Code only so far: the check for text in the prompt knows its prompt mark.
+- The waiter lives in the tab's shell. If cmux or the Mac restarts, the tab comes back as a plain shell; `cmux-park list` still shows how to resume each session.
+- `cmux-wake` does not know about parked tabs yet: a wait that fires for a parked session resumes it in a new tab.
+
 ## Development
 
-The code is the [`cmux_utils`](cmux_utils) package, standard library only: `core.py` holds what the tools share (paths, agent adapters, calls into cmux), `wake.py` is `cmux-wake`.
+The code is the [`cmux_utils`](cmux_utils) package, standard library only: `core.py` holds what the tools share (paths, agent adapters, calls into cmux), `wake.py` is `cmux-wake` and `park.py` is `cmux-park`.
 
 ```sh
 python3 -m unittest
