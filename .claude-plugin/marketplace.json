@@ -1,9 +1,9 @@
 {
-  "name": "cmux-wake",
+  "name": "cmux-utils",
   "owner": { "name": "salpers" },
   "plugins": [
     {
-      "name": "cmux-wake",
+      "name": "cmux-utils",
       "source": "./",
       "description": "Teaches Claude Code to schedule its own wake-ups with cmux-wake, at a time or when an event happens"
     }

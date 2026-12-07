@@ -10,7 +10,8 @@ from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
-import cmux_wake as cw
+import cmux_utils.wake as cw
+from cmux_utils import core
 
 
 def ok(stdout=""):
@@ -53,8 +54,8 @@ class Ticking(unittest.TestCase):
         for name, path in (("STATE", home), ("WAITS", home / "waits"), ("DONE", home / "done")):
             self.enterContext(mock.patch.object(cw, name, path))
         self.enterContext(mock.patch.object(cw, "HEARTBEAT", home / "heartbeat"))
-        self.enterContext(mock.patch.object(cw, "CONFIG", home / "config.json"))
-        self.enterContext(mock.patch.object(cw, "PANEL", home / "sidebars" / "cmux-wake.js"))
+        self.enterContext(mock.patch.object(core, "CONFIG", home / "config.json"))
+        self.enterContext(mock.patch.object(cw, "PANEL", home / "sidebars" / "cmux-utils.js"))
         self.calls = []
         self.alive = True
         self.active = True
@@ -65,7 +66,7 @@ class Ticking(unittest.TestCase):
         self.session_id = "s1"
         self.queued = ["m1"]  # ids `agent inbox --state queued` lists
         self.send_refused = False
-        self.enterContext(mock.patch.object(cw, "cmux", self.fake_cmux))
+        self.enterContext(mock.patch.object(core, "cmux", self.fake_cmux))
 
     if not hasattr(unittest.TestCase, "enterContext"):  # Python < 3.11
 
@@ -152,7 +153,7 @@ class Ticking(unittest.TestCase):
         sessions = {"sessions": [{"session_id": "s1", "active_for_surface": True, "agent": "claude",
                                   "workspace_id": "ws1", "session_home": "/Users/me/.claude-work"}]}  # fmt: skip
         self.fake_cmux = lambda *a: ok(json.dumps(sessions)) if a[:2] == ("sessions", "list") else ok()
-        with mock.patch.object(cw, "cmux", self.fake_cmux), mock.patch.dict("os.environ", CMUX_SURFACE_ID="surf1"):
+        with mock.patch.object(core, "cmux", self.fake_cmux), mock.patch.dict("os.environ", CMUX_SURFACE_ID="surf1"):
             cw.main(["add", "--in", "1h", "--fresh", "check on review feedback"])
         (wait,) = cw.load_all()
         self.assertEqual((wait["fresh"], wait["session"], wait["agent"]), (True, "", "claude"))
@@ -192,7 +193,7 @@ class Ticking(unittest.TestCase):
         self.assertEqual(len(self.sent("new-surface")), 1)
 
     def test_config_swaps_the_resume_command(self):
-        cw.CONFIG.write_text(json.dumps({"agents": {"claude": {"resume": ["cc", "-r", "{session}", "{prompt}"]}}}))
+        core.CONFIG.write_text(json.dumps({"agents": {"claude": {"resume": ["cc", "-r", "{session}", "{prompt}"]}}}))
         self.alive = False
         self.wait(at=1000)
         cw.tick(now=1000)
@@ -200,7 +201,7 @@ class Ticking(unittest.TestCase):
 
     def test_resume_can_be_a_shell_snippet_that_receives_the_config_dir(self):
         snippet = "s={home}; SEAT=${s##*/} wrapper -r {session} {prompt}"
-        cw.CONFIG.write_text(json.dumps({"agents": {"claude": {"resume": snippet}}}))
+        core.CONFIG.write_text(json.dumps({"agents": {"claude": {"resume": snippet}}}))
         self.alive = False
         self.wait(at=1000, home="/Users/me/.claude work")
         cw.tick(now=1000)
@@ -222,7 +223,7 @@ class Ticking(unittest.TestCase):
         )
 
     def test_a_broken_adapter_fails_that_wait_without_stopping_the_ticker(self):
-        cw.CONFIG.write_text(json.dumps({"agents": {"claude": {"resume": 42}}}))
+        core.CONFIG.write_text(json.dumps({"agents": {"claude": {"resume": 42}}}))
         self.alive = False
         self.wait(at=1000)
         self.assertEqual(cw.tick(now=1000), 0)
